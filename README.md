@@ -12,6 +12,8 @@
 
 Giấy nhớ todo cho Windows 11, viết bằng Rust với Win32 và Direct2D. Bật máy vào ngày có việc thì giấy nhớ hiện trên desktop với việc của hôm đó. Ngày không có việc thì app chạy ẩn. Bấm icon giấy nhớ ở khay hệ thống (mũi tên ^ cạnh đồng hồ) để gọi giấy nhớ lên, kể cả khi nó bị cửa sổ khác che.
 
+![Ba cửa sổ StickyTodo: danh sách việc có các bước và khối lệnh, lịch tháng, bảng Cài đặt màu xanh dương](assets/demo.png)
+
 Màu giấy, màu chữ, cỡ chữ và độ đậm cửa sổ chỉnh trong menu "…", mục "Cài đặt".
 
 ## Tải về
