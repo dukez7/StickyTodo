@@ -1,4 +1,5 @@
-use crate::date::{Date, add_months};
+use crate::autostart;
+use crate::date::{Date, add_months, ms_to_midnight, rollover};
 use crate::form::{Form, edit_colors};
 use crate::layout::{self, HEADER, Hit, Layout, View};
 use crate::render::{Frame, Renderer, palette};
@@ -10,6 +11,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -25,6 +27,8 @@ thread_local! {
 }
 
 const TICK_TIMER: usize = 1;
+const DAY_TIMER: usize = 2;
+const CLASS: PCWSTR = w!("StickyTodo");
 const STRIKE: Duration = Duration::from_millis(300);
 const HOLD: Duration = Duration::from_millis(450);
 
@@ -55,6 +59,7 @@ struct App {
     focus: Option<Hit>,
     ticked: Option<(u64, Instant)>,
     wants_menu: bool,
+    show_msg: u32,
     /// Height the window was last given, in pixels; differs after a manual resize
     fitted: i32,
     /// Shown in a message box once APP is no longer borrowed
@@ -92,7 +97,31 @@ pub fn report(hwnd: Option<HWND>, text: &str) {
     }
 }
 
-pub fn run(path: PathBuf) -> Result<()> {
+fn show_message() -> u32 {
+    unsafe { RegisterWindowMessageW(w!("StickyTodo.Show")) }
+}
+
+/// Returns None when another instance runs; unless this is the login start, that one is asked to show itself.
+pub fn claim_instance(startup: bool) -> Option<HANDLE> {
+    unsafe {
+        let mutex = CreateMutexW(None, false, w!("Local\\StickyTodo"));
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return Some(mutex.unwrap_or_default());
+        }
+        // The other instance may still be creating its window
+        for _ in 0..if startup { 0 } else { 30 } {
+            if let Ok(hwnd) = FindWindowW(CLASS, None) {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(Some(hwnd), show_message(), WPARAM(0), LPARAM(0));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    }
+}
+
+pub fn run(path: PathBuf, startup: bool) -> Result<()> {
     let data = match Data::load(&path) {
         Ok(data) => data,
         Err(e) => {
@@ -101,17 +130,16 @@ pub fn run(path: PathBuf) -> Result<()> {
         }
     };
     unsafe {
-        let class = w!("StickyTodo");
         let instance = GetModuleHandleW(None)?;
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: class,
+            lpszClassName: CLASS,
             ..Default::default()
         });
         let (x, y) = data.settings.pos.unwrap_or_default();
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!("StickyTodo"), WS_POPUP | WS_CLIPCHILDREN,
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("StickyTodo"), WS_POPUP | WS_CLIPCHILDREN,
             x, y, 320, 420, None, None, Some(instance.into()), None)?;
         let round = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, size_of_val(&round) as u32);
@@ -121,7 +149,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         let renderer = Renderer::new(hwnd)?;
         let layout = layout::build(&data, &view, (320.0, 420.0), &|_, _, _, _| 0.0);
         let mut app = App { hwnd, path, data, view, layout, renderer, form: None, form_error: "",
-            mouse: None, pressed: None, focus: None, ticked: None, wants_menu: false, fitted: 0, message: None };
+            mouse: None, pressed: None, focus: None, ticked: None, wants_menu: false, show_msg: show_message(), fitted: 0, message: None };
         if app.data.settings.pos.is_none() {
             let (left, top, width, _) = work_area(hwnd);
             let s = scale(hwnd);
@@ -129,8 +157,13 @@ pub fn run(path: PathBuf) -> Result<()> {
         }
         app.pin();
         app.refresh();
+        let _ = autostart::set(app.data.settings.autostart);
+        let show = !startup || app.data.has_open(today);
         APP.set(Some(app));
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        SetTimer(Some(hwnd), DAY_TIMER, ms_to_midnight(), None);
+        if show {
+            let _ = ShowWindow(hwnd, if startup { SW_SHOWNOACTIVATE } else { SW_SHOW });
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -302,6 +335,42 @@ impl App {
         self.select(today);
     }
 
+    /// Moves to the new day after midnight, a resume or a clock change.
+    fn check_day(&mut self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), DAY_TIMER, ms_to_midnight(), None);
+        }
+        let (old, new) = (self.view.today, Date::today());
+        if old == new {
+            return;
+        }
+        self.view.today = new;
+        let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        if self.view.form || (visible && self.view.selected != old) {
+            return self.relayout();
+        }
+        self.view.month = (new.y, new.m);
+        self.select(if visible { rollover(self.view.selected, old, new) } else { new });
+        self.refresh();
+        let show = if self.data.has_open(new) { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        unsafe {
+            let _ = ShowWindow(self.hwnd, show);
+        }
+    }
+
+    fn summon(&mut self) {
+        self.check_day();
+        if !self.view.form {
+            self.view.calendar = false;
+            self.go_today();
+        }
+        self.refresh();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
     fn end_hold(&mut self) {
         self.view.hold = None;
         self.ticked = None;
@@ -390,7 +459,11 @@ impl App {
             self.go_today();
             self.data.settings.folded = !self.data.settings.folded;
         } else if is(Command::Autostart) {
-            self.data.settings.autostart = !self.data.settings.autostart;
+            let on = !self.data.settings.autostart;
+            match autostart::set(on) {
+                Ok(()) => self.data.settings.autostart = on,
+                Err(e) => self.message = Some(format!("Không đổi được mục Chạy cùng Windows.\n{e}")),
+            }
         } else if is(Command::ClearDone) {
             self.end_hold();
             self.data.clear_done(self.view.selected);
@@ -526,6 +599,16 @@ impl App {
                 self.relayout();
             }
             WM_TIMER if wp.0 == TICK_TIMER => self.animate(),
+            WM_TIMER if wp.0 == DAY_TIMER => self.check_day(),
+            WM_TIMECHANGE => self.check_day(),
+            WM_POWERBROADCAST => {
+                if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                    self.check_day();
+                }
+                return Some(LRESULT(1));
+            }
+            WM_DISPLAYCHANGE => self.refresh(),
+            m if m == self.show_msg => self.summon(),
             WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE && !self.form_error.is_empty() => {
                 self.form_error = "";
                 self.redraw();
@@ -593,6 +676,13 @@ fn after_event(hwnd: HWND) {
     match show_menu(hwnd, &settings, anchor) {
         0 => {}
         id if id == Command::Hide as i32 => unsafe {
+            APP.with_borrow_mut(|app| {
+                if let Some(app) = app {
+                    app.view.calendar = false;
+                    app.go_today();
+                    app.refresh();
+                }
+            });
             let _ = ShowWindow(hwnd, SW_HIDE);
         },
         id if id == Command::Quit as i32 => unsafe {

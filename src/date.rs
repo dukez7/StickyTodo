@@ -50,6 +50,13 @@ impl Date {
     }
 }
 
+/// Milliseconds until one second past the next local midnight.
+pub fn ms_to_midnight() -> u32 {
+    let t = unsafe { GetLocalTime() };
+    let secs = (u32::from(t.wHour) * 60 + u32::from(t.wMinute)) * 60 + u32::from(t.wSecond);
+    (86_401 - secs) * 1000
+}
+
 impl TryFrom<String> for Date {
     type Error = String;
     fn try_from(s: String) -> Result<Date, String> {
