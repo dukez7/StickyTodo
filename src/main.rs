@@ -6,6 +6,7 @@ mod date;
 mod form;
 mod layout;
 mod render;
+mod steps;
 mod store;
 
 use std::path::PathBuf;

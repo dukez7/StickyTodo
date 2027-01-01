@@ -1,4 +1,5 @@
 use crate::date::Date;
+use crate::steps;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::Path;
@@ -108,6 +109,14 @@ impl Data {
     pub fn toggle(&mut self, id: u64) {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
             task.done = !task.done;
+        }
+    }
+
+    /// The task follows its steps: done once all are, open again when one is not.
+    pub fn toggle_step(&mut self, id: u64, line: usize) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+            task.detail = steps::toggle(&task.detail, line);
+            task.done = steps::parse(&task.detail).1.iter().all(|s| s.done);
         }
     }
 
@@ -228,5 +237,19 @@ mod tests {
         data.tasks[0].done = true;
         assert!(!data.has_open(day));
         assert_eq!(data.count_label(day), "Xong hết rồi");
+    }
+
+    #[test]
+    fn steps_finish_and_reopen_the_task() {
+        let mut data = Data::default();
+        data.upsert(None, "Dời VPS", "- [ ] a\n- [ ] b", d("2027-01-06"));
+        data.toggle_step(1, 0);
+        assert!(!data.tasks[0].done);
+        data.toggle_step(1, 1);
+        assert!(data.tasks[0].done);
+        data.toggle_step(1, 0);
+        assert!(!data.tasks[0].done);
+        data.toggle(1);
+        assert_eq!((data.tasks[0].done, data.tasks[0].detail.as_str()), (true, "- [ ] a\n- [x] b"));
     }
 }

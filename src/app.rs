@@ -3,6 +3,7 @@ use crate::date::{Date, add_months, ms_to_midnight, rollover};
 use crate::form::{Form, edit_colors};
 use crate::layout::{self, HEADER, Hit, Layout, View};
 use crate::render::{Frame, Renderer, palette};
+use crate::steps::{self, Block};
 use crate::store::{Data, Paper, Settings};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -10,7 +11,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -28,6 +32,7 @@ thread_local! {
 
 const TICK_TIMER: usize = 1;
 const DAY_TIMER: usize = 2;
+const COPY_TIMER: usize = 3;
 const CLASS: PCWSTR = w!("StickyTodo");
 const STRIKE: Duration = Duration::from_millis(300);
 const HOLD: Duration = Duration::from_millis(450);
@@ -58,6 +63,7 @@ struct App {
     /// Keyboard focus; a mouse click clears it
     focus: Option<Hit>,
     ticked: Option<(u64, Instant)>,
+    copied: Option<Hit>,
     wants_menu: bool,
     show_msg: u32,
     /// Height the window was last given, in pixels; differs after a manual resize
@@ -85,6 +91,27 @@ fn work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
     }
     let r = info.rcWork;
     (r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+fn set_clipboard(hwnd: HWND, text: &str) -> Result<()> {
+    let text: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    unsafe {
+        OpenClipboard(Some(hwnd))?;
+        let result = (|| {
+            EmptyClipboard()?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(&text[..]))?;
+            let target = GlobalLock(memory) as *mut u16;
+            if target.is_null() {
+                return Err(Error::from_thread());
+            }
+            target.copy_from_nonoverlapping(text.as_ptr(), text.len());
+            let _ = GlobalUnlock(memory);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0)))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 fn point(lp: LPARAM) -> (i32, i32) {
@@ -145,11 +172,12 @@ pub fn run(path: PathBuf, startup: bool) -> Result<()> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, size_of_val(&round) as u32);
 
         let today = Date::today();
-        let view = View { today, selected: today, month: (today.y, today.m), calendar: false, form: false, scroll: 0.0, hold: None };
+        let view = View { today, selected: today, month: (today.y, today.m), calendar: false, form: false, tall_form: false, scroll: 0.0, hold: None,
+            expanded: vec![], note: None };
         let renderer = Renderer::new(hwnd)?;
-        let layout = layout::build(&data, &view, (320.0, 420.0), &|_, _, _, _| 0.0);
+        let layout = layout::build(&data, &view, (320.0, 420.0), &|_, _, _| 0.0);
         let mut app = App { hwnd, path, data, view, layout, renderer, form: None, form_error: "",
-            mouse: None, pressed: None, focus: None, ticked: None, wants_menu: false, show_msg: show_message(), fitted: 0, message: None };
+            mouse: None, pressed: None, focus: None, ticked: None, copied: None, wants_menu: false, show_msg: show_message(), fitted: 0, message: None };
         if app.data.settings.pos.is_none() {
             let (left, top, width, _) = work_area(hwnd);
             let s = scale(hwnd);
@@ -189,7 +217,7 @@ impl App {
     }
 
     fn build(&self, size: (f32, f32)) -> Layout {
-        layout::build(&self.data, &self.view, size, &|t, done, detail, w| self.renderer.measure(t, done, detail, w))
+        layout::build(&self.data, &self.view, size, &|t, style, w| self.renderer.measure(t, style, w))
     }
 
     fn relayout(&mut self) {
@@ -281,6 +309,7 @@ impl App {
             focus: self.focus,
             strike: self.ticked.map(|(id, at)| (id, (at.elapsed().as_secs_f32() / STRIKE.as_secs_f32()).min(1.0))),
             form_error: self.form_error,
+            copied: self.copied,
         };
         if self.renderer.draw(&frame).is_err() {
             unsafe {
@@ -307,9 +336,16 @@ impl App {
             Ok(form) => {
                 self.form = Some(form);
                 self.view.form = true;
+                self.fit_form();
             }
             Err(e) => self.message = Some(format!("Không mở được ô nhập việc.\n{e}")),
         }
+    }
+
+    /// Gives the detail box room for long text; returns whether its size changed.
+    fn fit_form(&mut self) -> bool {
+        let tall = self.form.as_ref().is_some_and(|f| f.is_long());
+        std::mem::replace(&mut self.view.tall_form, tall) != tall
     }
 
     fn close_form(&mut self) {
@@ -319,6 +355,7 @@ impl App {
             }
         }
         self.view.form = false;
+        self.view.tall_form = false;
         self.form_error = "";
     }
 
@@ -379,10 +416,47 @@ impl App {
         }
     }
 
+    fn is_done(&self, id: u64) -> bool {
+        self.data.tasks.iter().any(|t| t.id == id && t.done)
+    }
+
+    fn toggle_step(&mut self, id: u64, line: usize) {
+        let was = self.is_done(id);
+        self.data.toggle_step(id, line);
+        self.save();
+        if self.is_done(id) != was {
+            self.hold(id);
+        }
+    }
+
+    fn copy(&mut self, hit: Hit, id: u64, line: Option<usize>, block: usize) {
+        let Some(task) = self.data.tasks.iter().find(|t| t.id == id) else { return };
+        let (intro, steps) = steps::parse(&task.detail);
+        let note = match line {
+            None => intro,
+            Some(line) => steps.into_iter().find(|s| s.line == line).map_or(vec![], |s| s.note),
+        };
+        let Some(Block::Code(text)) = note.get(block) else { return };
+        match set_clipboard(self.hwnd, text) {
+            Ok(()) => {
+                self.copied = Some(hit);
+                unsafe {
+                    SetTimer(Some(self.hwnd), COPY_TIMER, 1500, None);
+                }
+            }
+            Err(e) => self.message = Some(format!("Không chép được lệnh.\n{e}")),
+        }
+    }
+
     fn toggle(&mut self, id: u64) {
-        self.end_hold();
         self.data.toggle(id);
         self.save();
+        self.hold(id);
+    }
+
+    /// Plays the strike and keeps the task in place until it ends.
+    fn hold(&mut self, id: u64) {
+        self.end_hold();
         let mut animate = BOOL(1);
         unsafe {
             let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as *mut _), Default::default());
@@ -427,6 +501,16 @@ impl App {
             Hit::Day(day) => self.select(day),
             Hit::Check(id) => self.toggle(id),
             Hit::Edit(id) => self.open_form(Some(id)),
+            Hit::Expand(id) => {
+                let open = &mut self.view.expanded;
+                match open.iter().position(|e| *e == id) {
+                    Some(i) => drop(open.remove(i)),
+                    None => open.push(id),
+                }
+            }
+            Hit::Step(id, line) => self.toggle_step(id, line),
+            Hit::Note(id, line) => self.view.note = if self.view.note == Some((id, line)) { None } else { Some((id, line)) },
+            Hit::Copy(id, line, block) => self.copy(hit, id, line, block),
             Hit::Delete(id) => {
                 if self.form.as_ref().is_some_and(|f| f.id == Some(id)) {
                     self.close_form();
@@ -440,7 +524,7 @@ impl App {
             Hit::Field(_) => {}
         }
         self.refresh();
-        if self.focus.is_some_and(|f| !self.layout.order.contains(&f)) {
+        if self.focus.is_some_and(|f| !self.layout.order.iter().any(|(_, h)| *h == f)) {
             self.focus = None;
         }
     }
@@ -489,12 +573,12 @@ impl App {
         let field = self.form.as_ref().and_then(|f| f.fields.iter().position(|h| *h == focused || unsafe { GetParent(focused) }.is_ok_and(|p| p == *h)));
         let current = field.map(Hit::Field).or(self.focus);
         let order = &self.layout.order;
-        let next = match current.and_then(|c| order.iter().position(|h| *h == c)) {
+        let next = match current.and_then(|c| order.iter().position(|(_, h)| *h == c)) {
             Some(i) => (i + if back { order.len() - 1 } else { 1 }) % order.len(),
             None if back => order.len() - 1,
             None => 0,
         };
-        let hit = order[next];
+        let (at, hit) = order[next];
         self.focus = Some(hit);
         let target = match (hit, &self.form) {
             (Hit::Field(i), Some(form)) => form.fields[i],
@@ -503,12 +587,11 @@ impl App {
         unsafe {
             let _ = SetFocus(Some(target));
         }
-        if let Hit::Check(id) | Hit::Edit(id) | Hit::Delete(id) = hit
-            && let Some(row) = self.layout.rows.iter().find(|r| r.id == id)
-        {
+        let in_list = matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Delete(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Copy(..));
+        if in_list {
             let list = self.layout.list;
-            let below = (row.rect.y + row.rect.h - list.y - list.h).max(0.0);
-            let above = (list.y - row.rect.y).max(0.0);
+            let below = (at.y + at.h - list.y - list.h).max(0.0);
+            let above = (list.y - at.y).max(0.0);
             self.view.scroll += if above > 0.0 { -above } else { below };
         }
         self.relayout();
@@ -599,6 +682,13 @@ impl App {
                 self.relayout();
             }
             WM_TIMER if wp.0 == TICK_TIMER => self.animate(),
+            WM_TIMER if wp.0 == COPY_TIMER => {
+                self.copied = None;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), COPY_TIMER);
+                }
+                self.redraw();
+            }
             WM_TIMER if wp.0 == DAY_TIMER => self.check_day(),
             WM_TIMECHANGE => self.check_day(),
             WM_POWERBROADCAST => {
@@ -609,9 +699,13 @@ impl App {
             }
             WM_DISPLAYCHANGE => self.refresh(),
             m if m == self.show_msg => self.summon(),
-            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE && !self.form_error.is_empty() => {
+            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
+                if self.fit_form() {
+                    self.refresh();
+                } else if !self.form_error.is_empty() {
+                    self.redraw();
+                }
                 self.form_error = "";
-                self.redraw();
             }
             _ => return None,
         }

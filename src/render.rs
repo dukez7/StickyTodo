@@ -1,5 +1,5 @@
 use crate::date::Date;
-use crate::layout::{Hit, Layout, Rect, View};
+use crate::layout::{CODE_PAD, Hit, Layout, Rect, STEP_CLOSED, Style, View};
 use crate::store::{Data, Paper};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
@@ -40,6 +40,8 @@ pub struct Frame<'a> {
     /// Task id and progress 0..=1 of the running strike animation
     pub strike: Option<(u64, f32)>,
     pub form_error: &'a str,
+    /// Command just copied
+    pub copied: Option<Hit>,
 }
 
 struct Formats {
@@ -47,6 +49,9 @@ struct Formats {
     detail: IDWriteTextFormat,
     done_title: IDWriteTextFormat,
     done_detail: IDWriteTextFormat,
+    step: IDWriteTextFormat,
+    done_step: IDWriteTextFormat,
+    code: IDWriteTextFormat,
     /// 13 px, centered both ways
     button: IDWriteTextFormat,
     weekday: IDWriteTextFormat,
@@ -111,6 +116,9 @@ fn formats(write: &IDWriteFactory5) -> Result<Formats> {
             detail: make(ui, None, 400, 13.0, 18.0)?,
             done_title: make(w!("Patrick Hand"), Some(&hand), 400, 17.0, 22.0)?,
             done_detail: make(w!("Patrick Hand"), Some(&hand), 400, 15.0, 18.0)?,
+            step: make(ui, None, 400, 14.0, 20.0)?,
+            done_step: make(w!("Patrick Hand"), Some(&hand), 400, 16.0, 20.0)?,
+            code: make(w!("Consolas"), None, 400, 12.0, 17.0)?,
             button: centered(make(ui, None, 400, 13.0, 18.0)?)?,
             weekday: centered(make(ui, None, 400, 12.0, 16.0)?)?,
             icon,
@@ -161,21 +169,23 @@ impl Renderer {
         unsafe { self.write.CreateTextLayout(&HSTRING::from(text), format, width, height) }
     }
 
-    fn task_format(&self, done: bool, is_detail: bool) -> &IDWriteTextFormat {
-        match (done, is_detail) {
-            (false, false) => &self.formats.title,
-            (false, true) => &self.formats.detail,
-            (true, false) => &self.formats.done_title,
-            (true, true) => &self.formats.done_detail,
+    fn format(&self, style: Style) -> &IDWriteTextFormat {
+        match style {
+            Style::Title => &self.formats.title,
+            Style::Detail => &self.formats.detail,
+            Style::DoneTitle => &self.formats.done_title,
+            Style::DoneDetail => &self.formats.done_detail,
+            Style::Step => &self.formats.step,
+            Style::DoneStep => &self.formats.done_step,
+            Style::Code => &self.formats.code,
         }
     }
 
-    pub fn measure(&self, text: &str, done: bool, is_detail: bool, width: f32) -> f32 {
+    pub fn measure(&self, text: &str, style: Style, width: f32) -> f32 {
         let mut m = DWRITE_TEXT_METRICS::default();
-        let fallback = if is_detail { 18.0 } else { 22.0 };
-        match self.text_layout(text, self.task_format(done, is_detail), width, f32::MAX) {
+        match self.text_layout(text, self.format(style), width, f32::MAX) {
             Ok(layout) if unsafe { layout.GetMetrics(&mut m) }.is_ok() => m.height,
-            _ => fallback,
+            _ => 22.0,
         }
     }
 
@@ -210,7 +220,7 @@ impl Renderer {
             target.BeginDraw();
             target.Clear(Some(&color(p.paper)));
             let brush = |c| target.CreateSolidColorBrush(&color(c), None);
-            let painter = Painter { r: self, t: &target, text: brush(p.text)?, muted: brush(p.muted)?, line: brush(p.line)?, frame };
+            let painter = Painter { r: self, t: &target, text: brush(p.text)?, muted: brush(p.muted)?, line: brush(p.line)?, code: brush(mix(p.paper, p.line))?, frame };
             let painted = painter.paint();
             let ended = target.EndDraw(None, None);
             if ended.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
@@ -219,6 +229,14 @@ impl Renderer {
             painted.and(ended)
         }
     }
+}
+
+fn utf16_len(s: &str) -> u32 {
+    s.encode_utf16().count() as u32
+}
+
+fn mix(a: u32, b: u32) -> u32 {
+    (a & 0xFEFEFE) / 2 + (b & 0xFEFEFE) / 2
 }
 
 fn color(rgb: u32) -> D2D1_COLOR_F {
@@ -232,6 +250,7 @@ struct Painter<'a> {
     text: ID2D1SolidColorBrush,
     muted: ID2D1SolidColorBrush,
     line: ID2D1SolidColorBrush,
+    code: ID2D1SolidColorBrush,
     frame: &'a Frame<'a>,
 }
 
@@ -287,33 +306,61 @@ impl Painter<'_> {
                 continue;
             }
             let Some(task) = data.tasks.iter().find(|t| t.id == row.id) else { continue };
-            unsafe {
-                if hover == Some(Hit::Edit(row.id)) {
-                    let r = Rect::new(42.0, row.rect.y + 2.0, row.title.w + 8.0, row.rect.h - 4.0);
-                    self.t.FillRoundedRectangle(&rounded(r, 4.0), &self.line);
-                }
-                let (cx, cy) = (14.0, row.rect.y + 9.0);
-                let edge = if task.done { &self.line } else { &self.muted };
-                self.t.DrawRoundedRectangle(&rounded(Rect::new(cx + 0.75, cy + 0.75, 16.5, 16.5), 4.0), edge, 1.5, None);
-                if task.done {
-                    self.t.SetTransform(&Matrix3x2::translation(cx, cy));
-                    self.t.DrawGeometry(&self.r.tick, &self.muted, 2.0, &self.r.round);
-                    self.t.SetTransform(&Matrix3x2::identity());
-                }
+            let hovered = hover == Some(Hit::Expand(row.id)) || (hover == Some(Hit::Edit(row.id)) && row.title.w > layout.list.w - 100.0);
+            if hovered {
+                let height = row.title.h + row.detail.as_ref().map_or(0.0, |d| d.1.h) + 8.0;
+                let r = Rect::new(42.0, row.title.y - 4.0, row.title.w + 8.0, height);
+                unsafe { self.t.FillRoundedRectangle(&rounded(r, 4.0), &self.line) };
             }
-            let brush = if task.done { &self.muted } else { &self.text };
-            let title = self.r.text_layout(&task.title, self.r.task_format(task.done, false), row.title.w, row.title.h)?;
+            self.checkbox(Rect::new(14.0, row.rect.y + 9.0, 18.0, 18.0), task.done);
+            let (brush, title, detail) = if task.done {
+                (&self.muted, Style::DoneTitle, Style::DoneDetail)
+            } else {
+                (&self.text, Style::Title, Style::Detail)
+            };
+            let title = self.r.text_layout(&task.title, self.r.format(title), row.title.w, row.title.h)?;
             unsafe { self.t.DrawTextLayout(v(row.title.x, row.title.y), &title, brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
-            if let Some(r) = row.detail {
-                let brush = if hover == Some(Hit::Edit(row.id)) { brush } else { &self.muted };
-                self.write(&task.detail, self.r.task_format(task.done, true), brush, r)?;
+            if let Some((text, r)) = &row.detail {
+                self.write(text, self.r.format(detail), if hovered { brush } else { &self.muted }, *r)?;
             }
             if task.done {
                 let progress = self.frame.strike.filter(|s| s.0 == task.id).map_or(1.0, |s| s.1);
-                self.strike(&title, task.title.encode_utf16().count() as u32, row.title, progress)?;
+                self.strike(&title, utf16_len(&task.title), row.title, progress)?;
+            }
+        }
+        for step in &layout.steps {
+            self.checkbox(step.check, step.done);
+            let (brush, style) = if step.done { (&self.muted, Style::DoneStep) } else { (&self.text, Style::Step) };
+            let text = self.r.text_layout(&step.title, self.r.format(style), step.rect.w, step.rect.h)?;
+            unsafe { self.t.DrawTextLayout(v(step.rect.x, step.rect.y), &text, brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+            if step.done {
+                let arrow = if step.note.is_some() { utf16_len(STEP_CLOSED) } else { 0 };
+                self.strike(&text, utf16_len(&step.title) - arrow, step.rect, 1.0)?;
+            }
+        }
+        for note in &layout.notes {
+            if note.code {
+                unsafe { self.t.FillRoundedRectangle(&rounded(note.rect, 4.0), &self.code) };
+                let r = Rect::new(note.rect.x + 8.0, note.rect.y + 6.0, note.rect.w - CODE_PAD, note.rect.h - 12.0);
+                self.write(&note.text, &self.r.formats.code, &self.text, r)?;
+            } else {
+                self.write(&note.text, &self.r.formats.detail, &self.text, note.rect)?;
             }
         }
         Ok(())
+    }
+
+    fn checkbox(&self, r: Rect, done: bool) {
+        let edge = if done { &self.line } else { &self.muted };
+        unsafe {
+            self.t.DrawRoundedRectangle(&rounded(inset(r, 0.75), 4.0), edge, 1.5, None);
+            if done {
+                let k = r.w / 18.0;
+                self.t.SetTransform(&Matrix3x2 { m11: k, m12: 0.0, m21: 0.0, m22: k, m31: r.x, m32: r.y });
+                self.t.DrawGeometry(&self.r.tick, &self.muted, 2.0, &self.r.round);
+                self.t.SetTransform(&Matrix3x2::identity());
+            }
+        }
     }
 
     fn strike(&self, title: &IDWriteTextLayout, len: u32, at: Rect, progress: f32) -> Result<()> {
@@ -345,8 +392,9 @@ impl Painter<'_> {
             Hit::Day(d) => d == view.selected,
             _ => false,
         };
-        let is_row = matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Delete(_));
-        if (pressed || hover) && !matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Field(_)) {
+        let pencil = matches!(hit, Hit::Edit(_)) && r.w <= 28.0;
+        let is_row = matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Delete(_) | Hit::Expand(_));
+        if (pressed || hover) && (pencil || !matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Field(_))) {
             unsafe { self.t.FillRoundedRectangle(&rounded(if matches!(hit, Hit::Day(_)) { inset(r, 1.0) } else { r }, 4.0), &self.line) };
         }
         let strong = if pressed || hover { &self.text } else { &self.muted };
@@ -357,10 +405,13 @@ impl Painter<'_> {
             Hit::Menu => icon("\u{E712}")?,
             Hit::PrevMonth => icon("\u{E76B}")?,
             Hit::NextMonth => icon("\u{E76C}")?,
-            Hit::Delete(id) => {
+            Hit::Copy(..) if r.h < 20.0 => {}
+            Hit::Copy(..) => icon(if self.frame.copied == Some(hit) { "\u{E73E}" } else { "\u{E8C8}" })?,
+            Hit::Edit(_) if !pencil => {}
+            Hit::Delete(id) | Hit::Edit(id) => {
                 let row_hover = self.frame.mouse.and_then(|(x, y)| self.frame.layout.row_at(x, y)) == Some(id);
                 if row_hover || self.frame.focus == Some(hit) {
-                    icon("\u{E711}")?;
+                    icon(if pencil { "\u{E70F}" } else { "\u{E711}" })?;
                 }
             }
             Hit::Today => self.write("Hôm nay", &f.button, &self.text, r)?,
@@ -374,7 +425,7 @@ impl Painter<'_> {
             Hit::Field(_) => unsafe {
                 self.t.DrawRoundedRectangle(&rounded(inset(r, 0.5), 4.0), &self.muted, 1.0, None);
             },
-            Hit::Check(_) | Hit::Edit(_) => {}
+            Hit::Check(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) => {}
         }
         if self.frame.focus == Some(hit) && !matches!(hit, Hit::Field(_)) {
             let by = if is_row { 0.0 } else { 1.0 };

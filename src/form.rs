@@ -41,6 +41,9 @@ impl Form {
             let detail = child(w!("EDIT"), &detail, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL)?;
             let picker = child(DATETIMEPICK_CLASSW, "", DTS_SHORTDATEFORMAT as i32)?;
             SendMessageW(title, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(w!("Tiêu đề").as_ptr() as isize)));
+            SendMessageW(detail, EM_SETLIMITTEXT, Some(WPARAM(0)), None);
+            // Text copied from editors often ends its lines with a bare LF
+            SendMessageW(detail, EM_SETEXTENDEDSTYLE, Some(WPARAM(ES_EX_ALLOWEOL_LF as usize)), Some(LPARAM(ES_EX_ALLOWEOL_LF as isize)));
             let _ = SetWindowSubclass(detail, Some(detail_proc), 1, 0);
             SendMessageW(picker, DTM_SETFORMATW, None, Some(LPARAM(w!("dd/MM/yyyy").as_ptr() as isize)));
             let day = task.map_or(date, |t| t.date);
@@ -49,6 +52,10 @@ impl Form {
             let _ = SetFocus(Some(title));
             Ok(Form { id: task.map(|t| t.id), fields: [title, detail, picker], font: HFONT::default(), font_scale: 0.0 })
         }
+    }
+
+    pub fn is_long(&self) -> bool {
+        unsafe { SendMessageW(self.fields[1], EM_GETLINECOUNT, None, None).0 > 2 }
     }
 
     pub fn values(&self) -> (String, String, Date) {
@@ -82,6 +89,11 @@ impl Form {
 // EM_SETCUEBANNER does nothing on multi-line edits
 extern "system" fn detail_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     unsafe {
+        if msg == WM_MOUSEWHEEL {
+            // Edits without a scroll bar ignore the wheel
+            let lines = -((wp.0 >> 16) as i16 as isize) * 3 / 120;
+            return SendMessageW(hwnd, EM_LINESCROLL, None, Some(LPARAM(lines)));
+        }
         let result = DefSubclassProc(hwnd, msg, wp, lp);
         if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 {
             let dc = GetDC(Some(hwnd));

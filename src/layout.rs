@@ -1,9 +1,12 @@
 use crate::date::{Date, days_in_month};
+use crate::steps::{self, Block};
 use crate::store::Data;
 
 pub const HEADER: f32 = 52.0;
 const ADD_AREA: f32 = 42.0;
 const FORM_AREA: f32 = 150.0;
+/// Extra height of the detail box while it holds more than two lines
+const TALL: f32 = 100.0;
 const BUTTON: f32 = 28.0;
 const DAY_HEIGHT: f32 = 36.0;
 
@@ -43,6 +46,14 @@ pub enum Hit {
     Check(u64),
     Edit(u64),
     Delete(u64),
+    /// Opens or closes a task's steps
+    Expand(u64),
+    /// Checkbox of the step on this line of the task's detail
+    Step(u64, usize),
+    /// Opens or closes that step's note
+    Note(u64, usize),
+    /// Command number n of an open note, or of the text before the steps (no line)
+    Copy(u64, Option<usize>, usize),
     Add,
     /// Native form control: 0 title, 1 detail, 2 date
     Field(usize),
@@ -50,30 +61,66 @@ pub enum Hit {
     Save,
 }
 
+/// Text styles, shared by measuring and drawing
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Style {
+    Title,
+    Detail,
+    DoneTitle,
+    DoneDetail,
+    Step,
+    DoneStep,
+    Code,
+}
+
+pub type Measure<'a> = &'a dyn Fn(&str, Style, f32) -> f32;
+
 pub struct View {
     pub today: Date,
     pub selected: Date,
     pub month: (i32, u32),
     pub calendar: bool,
     pub form: bool,
+    pub tall_form: bool,
     pub scroll: f32,
     /// Task kept in its old place while its tick animation runs
     pub hold: Option<u64>,
+    pub expanded: Vec<u64>,
+    /// The one open note: task and step line
+    pub note: Option<(u64, usize)>,
 }
 
 pub struct Row {
     pub id: u64,
     pub rect: Rect,
     pub title: Rect,
-    pub detail: Option<Rect>,
+    /// The detail, or the progress line of a task with steps
+    pub detail: Option<(String, Rect)>,
+}
+
+pub struct StepRow {
+    pub check: Rect,
+    pub rect: Rect,
+    pub title: String,
+    pub done: bool,
+    /// Whether the note is open; None when the step has none
+    pub note: Option<bool>,
+}
+
+pub struct NoteRow {
+    pub rect: Rect,
+    pub text: String,
+    pub code: bool,
 }
 
 pub struct Layout {
     /// Visible targets only
     pub hits: Vec<(Rect, Hit)>,
     /// Every target in Tab order, including rows scrolled out of view
-    pub order: Vec<Hit>,
+    pub order: Vec<(Rect, Hit)>,
     pub rows: Vec<Row>,
+    pub steps: Vec<StepRow>,
+    pub notes: Vec<NoteRow>,
     pub list: Rect,
     pub calendar: Option<Rect>,
     pub form: Option<Rect>,
@@ -85,7 +132,7 @@ pub struct Layout {
 impl Layout {
     fn push(&mut self, rect: Rect, hit: Hit) {
         self.hits.push((rect, hit));
-        self.order.push(hit);
+        self.order.push((rect, hit));
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
@@ -98,12 +145,14 @@ impl Layout {
     }
 }
 
-pub fn build(data: &Data, view: &View, size: (f32, f32), measure: &dyn Fn(&str, bool, bool, f32) -> f32) -> Layout {
+pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> Layout {
     let (w, h) = size;
     let mut l = Layout {
         hits: vec![],
         order: vec![],
         rows: vec![],
+        steps: vec![],
+        notes: vec![],
         list: Rect::new(0.0, HEADER, w, 0.0),
         calendar: None,
         form: None,
@@ -124,22 +173,59 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: &dyn Fn(&str, 
     }
     top += 4.0;
 
-    let text_width = w - 96.0;
+    let mut targets = vec![];
     let mut content = 0.0;
     for task in data.for_day(view.selected, view.hold) {
-        let title_h = measure(&task.title, task.done, false, text_width);
-        let detail_h = if task.detail.is_empty() { 0.0 } else { measure(&task.detail, task.done, true, text_width) };
+        let (intro, steps) = steps::parse(&task.detail);
+        let text_width = if steps.is_empty() { w - 96.0 } else { w - 126.0 };
+        let (title_style, detail_style) = if task.done { (Style::DoneTitle, Style::DoneDetail) } else { (Style::Title, Style::Detail) };
+        let open = view.expanded.contains(&task.id);
+        let detail = if steps.is_empty() { task.detail.clone() } else { one_line(progress(&steps, open), &|t| measure(t, detail_style, text_width)) };
+        let title_h = measure(&task.title, title_style, text_width);
+        let detail_h = if detail.is_empty() { 0.0 } else { measure(&detail, detail_style, text_width) };
         let height = (title_h + detail_h + 12.0).max(DAY_HEIGHT);
+        let y = content;
+        let body = Rect::new(42.0, y + 4.0, text_width + 8.0, height - 8.0);
+        targets.push((Rect::new(8.0, y + 3.0, 30.0, 30.0), Hit::Check(task.id)));
+        if steps.is_empty() {
+            targets.push((body, Hit::Edit(task.id)));
+        } else {
+            targets.push((body, Hit::Expand(task.id)));
+            targets.push((Rect::new(w - 66.0, y + 4.0, BUTTON, BUTTON), Hit::Edit(task.id)));
+        }
+        targets.push((Rect::new(w - 36.0, y + 4.0, BUTTON, BUTTON), Hit::Delete(task.id)));
+        content += height;
+
+        if open && !steps.is_empty() {
+            notes(&mut l, &mut targets, &mut content, intro, (task.id, None), measure);
+            for step in steps {
+                let style = if step.done { Style::DoneStep } else { Style::Step };
+                let is_open = view.note == Some((task.id, step.line));
+                let note = (!step.note.is_empty()).then_some(is_open);
+                let title = step.title + note.map_or("", |open| if open { STEP_OPEN } else { STEP_CLOSED });
+                let rect = Rect::new(STEP_X, content + 3.0, w - STEP_X - 14.0, measure(&title, style, w - STEP_X - 14.0));
+                targets.push((Rect::new(42.0, content, 24.0, 26.0), Hit::Step(task.id, step.line)));
+                if note.is_some() {
+                    targets.push((Rect::new(rect.x - 4.0, content, rect.w + 8.0, rect.h + 6.0), Hit::Note(task.id, step.line)));
+                }
+                l.steps.push(StepRow { check: Rect::new(46.0, content + 5.0, 16.0, 16.0), rect, title, done: step.done, note });
+                content += rect.h + 6.0;
+                if is_open {
+                    notes(&mut l, &mut targets, &mut content, step.note, (task.id, Some(step.line)), measure);
+                }
+            }
+            content += 4.0;
+        }
         l.rows.push(Row {
             id: task.id,
-            rect: Rect::new(0.0, content, w, height),
-            title: Rect::new(46.0, content + 6.0, text_width, title_h),
-            detail: (detail_h > 0.0).then(|| Rect::new(46.0, content + 6.0 + title_h, text_width, detail_h)),
+            rect: Rect::new(0.0, y, w, content - y),
+            title: Rect::new(46.0, y + 6.0, text_width, title_h),
+            detail: (detail_h > 0.0).then(|| (detail, Rect::new(46.0, y + 6.0 + title_h, text_width, detail_h))),
         });
-        content += height;
     }
 
-    let bottom = if view.form { FORM_AREA } else { ADD_AREA };
+    let form_area = if view.tall_form { FORM_AREA + TALL } else { FORM_AREA };
+    let bottom = if view.form { form_area } else { ADD_AREA };
     l.list = Rect::new(0.0, top, w, content.min((h - top - bottom).max(0.0)));
     l.max_scroll = content - l.list.h;
     l.scroll = view.scroll.clamp(0.0, l.max_scroll);
@@ -149,44 +235,93 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: &dyn Fn(&str, 
     for row in &mut l.rows {
         row.rect.y += offset;
         row.title.y += offset;
-        if let Some(detail) = &mut row.detail {
+        if let Some((_, detail)) = &mut row.detail {
             detail.y += offset;
         }
-        let y = row.rect.y;
-        let targets = [
-            (Rect::new(8.0, y + 3.0, 30.0, 30.0), Hit::Check(row.id)),
-            (Rect::new(42.0, y + 4.0, text_width + 8.0, row.rect.h - 8.0), Hit::Edit(row.id)),
-            (Rect::new(w - 36.0, y + 4.0, BUTTON, BUTTON), Hit::Delete(row.id)),
-        ];
-        for (rect, hit) in targets {
-            l.order.push(hit);
-            if let Some(rect) = rect.clip_y(list) {
-                l.hits.push((rect, hit));
-            }
+    }
+    for step in &mut l.steps {
+        step.rect.y += offset;
+        step.check.y += offset;
+    }
+    for note in &mut l.notes {
+        note.rect.y += offset;
+    }
+    for (mut rect, hit) in targets {
+        rect.y += offset;
+        l.order.push((rect, hit));
+        if let Some(rect) = rect.clip_y(list) {
+            l.hits.push((rect, hit));
         }
     }
 
     let y = l.list.y + l.list.h;
     if view.form {
-        l.form = Some(Rect::new(0.0, y, w, FORM_AREA));
+        l.form = Some(Rect::new(0.0, y, w, form_area));
+        let buttons = y + form_area - 42.0;
         for (i, rect) in fields(l.form.unwrap()).into_iter().enumerate() {
             l.push(rect, Hit::Field(i));
         }
-        l.push(Rect::new(w - 122.0, y + 108.0, 52.0, BUTTON), Hit::Cancel);
-        l.push(Rect::new(w - 66.0, y + 108.0, 52.0, BUTTON), Hit::Save);
+        l.push(Rect::new(w - 122.0, buttons, 52.0, BUTTON), Hit::Cancel);
+        l.push(Rect::new(w - 66.0, buttons, 52.0, BUTTON), Hit::Save);
     } else {
         l.push(Rect::new(10.0, y + 4.0, 112.0, BUTTON), Hit::Add);
     }
     l
 }
 
+const STEP_X: f32 = 70.0;
+pub const STEP_OPEN: &str = "\u{A0}\u{25BE}";
+pub const STEP_CLOSED: &str = "\u{A0}\u{25B8}";
+
+fn progress(steps: &[steps::Step], open: bool) -> String {
+    let count = format!("{}/{}", steps.iter().filter(|s| s.done).count(), steps.len());
+    match steps.iter().find(|s| !s.done) {
+        Some(next) if !open => format!("{count} · Tiếp: {}", next.title),
+        _ => count,
+    }
+}
+
+/// Drops words from the end until the text fits on one line.
+fn one_line(text: String, height: &dyn Fn(&str) -> f32) -> String {
+    let line = height("x");
+    let mut short = text.as_str();
+    let mut shown = text.clone();
+    while height(&shown) > line {
+        let Some((rest, _)) = short.rsplit_once(' ') else { break };
+        short = rest;
+        shown = format!("{short}…");
+    }
+    shown
+}
+
+fn notes(l: &mut Layout, targets: &mut Vec<(Rect, Hit)>, content: &mut f32, blocks: Vec<Block>, of: (u64, Option<usize>), measure: Measure) {
+    let x = if of.1.is_some() { STEP_X } else { 46.0 };
+    let width = l.list.w - x - 14.0;
+    for (i, block) in blocks.into_iter().enumerate() {
+        let (text, code) = match block {
+            Block::Text(text) => (text, false),
+            Block::Code(text) => (text, true),
+        };
+        let height = if code { measure(&text, Style::Code, width - CODE_PAD) + 12.0 } else { measure(&text, Style::Detail, width) };
+        let rect = Rect::new(x, *content, width, height);
+        if code {
+            targets.push((Rect::new(x + width - 27.0, *content + 2.0, 25.0, 25.0), Hit::Copy(of.0, of.1, i)));
+        }
+        l.notes.push(NoteRow { rect, text, code });
+        *content += height + 4.0;
+    }
+}
+
+/// Room left of the text, and right of it for the copy icon
+pub const CODE_PAD: f32 = 8.0 + 30.0;
+
 /// Title, detail and date boxes, borders included.
 pub fn fields(form: Rect) -> [Rect; 3] {
     let w = form.w - 28.0;
     [
         Rect::new(14.0, form.y + 8.0, w, 28.0),
-        Rect::new(14.0, form.y + 56.0, w, 46.0),
-        Rect::new(14.0, form.y + 108.0, w - 114.0, 28.0),
+        Rect::new(14.0, form.y + 56.0, w, form.h - 104.0),
+        Rect::new(14.0, form.y + form.h - 42.0, w - 114.0, 28.0),
     ]
 }
 
@@ -229,7 +364,7 @@ mod tests {
 
     fn view(calendar: bool, scroll: f32) -> View {
         let today = d("2027-01-01");
-        View { today, selected: today, month: (2027, 1), calendar, form: false, scroll, hold: None }
+        View { today, selected: today, month: (2027, 1), calendar, form: false, tall_form: false, scroll, hold: None, expanded: vec![], note: None }
     }
 
     fn data(titles: &[String]) -> Data {
@@ -240,7 +375,7 @@ mod tests {
         data
     }
 
-    fn measure(text: &str, _: bool, _: bool, _: f32) -> f32 {
+    fn measure(text: &str, _: Style, _: f32) -> f32 {
         22.0 * text.chars().count().div_ceil(30) as f32
     }
 
@@ -289,7 +424,7 @@ mod tests {
             }
         }
         assert!(!matches!(l.hit(20.0, l.list.y - 2.0), Some(Hit::Check(_))));
-        assert_eq!(l.order.iter().filter(|h| matches!(h, Hit::Check(_))).count(), 50);
+        assert_eq!(l.order.iter().filter(|(_, h)| matches!(h, Hit::Check(_))).count(), 50);
     }
 
     #[test]
@@ -307,7 +442,7 @@ mod tests {
         v.form = true;
         let l = lay(&data, &v);
         assert!(l.wanted_height > 600.0);
-        assert!(l.form.is_some() && !l.order.contains(&Hit::Add));
+        assert!(l.form.is_some() && !l.order.iter().any(|(_, h)| *h == Hit::Add));
     }
 
     #[test]
@@ -315,8 +450,36 @@ mod tests {
         let mut data = data(&["x".into()]);
         data.settings.folded = true;
         let l = lay(&data, &view(true, 0.0));
-        assert_eq!(l.order, [Hit::Calendar, Hit::Pin, Hit::Menu]);
+        assert_eq!(l.order.iter().map(|o| o.1).collect::<Vec<_>>(), [Hit::Calendar, Hit::Pin, Hit::Menu]);
         assert_eq!(l.wanted_height, HEADER);
+    }
+
+    #[test]
+    fn progress_stays_on_one_line() {
+        let mut data = Data::default();
+        data.upsert(None, "t", &format!("- [ ] {}", "từ ".repeat(40)), d("2027-01-01"));
+        let text = lay(&data, &view(false, 0.0)).rows[0].detail.clone().unwrap().0;
+        assert!(text.starts_with("0/1 · Tiếp: từ") && text.ends_with('…') && text.chars().count() <= 30, "{text}");
+    }
+
+    #[test]
+    fn steps_open_one_note_at_a_time() {
+        let mut data = Data::default();
+        data.upsert(None, "Dời VPS", "- [x] a\n- [ ] b\n  - chạy: `pm2 list all`\n- [ ] c\n  ghi chú", d("2027-01-01"));
+        let mut v = view(false, 0.0);
+        let l = lay(&data, &v);
+        assert_eq!(l.rows[0].detail.as_ref().unwrap().0, "1/3 · Tiếp: b");
+        assert!(l.steps.is_empty() && l.hits.iter().any(|(_, h)| *h == Hit::Expand(1)));
+
+        v.expanded = vec![1];
+        v.note = Some((1, 1));
+        let l = lay(&data, &v);
+        assert_eq!(l.rows[0].detail.as_ref().unwrap().0, "1/3");
+        assert_eq!(l.steps.iter().map(|s| (s.done, s.note)).collect::<Vec<_>>(), [(true, None), (false, Some(true)), (false, Some(false))]);
+        assert_eq!(l.notes.iter().map(|n| (n.text.as_str(), n.code)).collect::<Vec<_>>(), [("chạy:", false), ("pm2 list all", true)]);
+        assert!(l.hits.iter().any(|(_, h)| *h == Hit::Copy(1, Some(1), 1)));
+        let bottoms: Vec<_> = l.steps.iter().map(|s| s.rect.y).collect();
+        assert!(l.notes[1].rect.y + l.notes[1].rect.h <= bottoms[2]);
     }
 
     #[test]
