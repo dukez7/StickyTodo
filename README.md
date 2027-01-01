@@ -15,6 +15,8 @@ Dán danh sách Markdown vào ô Chi tiết. Mỗi dòng `- [ ]` là một bư�
 - [ ] Bật bot trên máy mới
 ````
 
+Có sẵn file `.md` thì bấm icon nhập ở góc dưới bên phải, chọn file, tick các phần cần lấy rồi chọn ngày. Mỗi tiêu đề `##` có bước `- [ ]` thành một việc. App chỉ chép một lần, sửa file sau đó không đổi việc đã nhập.
+
 Bấm tên việc để mở các bước, bấm một bước để xem ghi chú. Khối lệnh có icon để chép.
 
 ## Build

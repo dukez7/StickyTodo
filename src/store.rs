@@ -106,6 +106,13 @@ impl Data {
         true
     }
 
+    /// Adds a task from a file; it is done when all its steps are.
+    pub fn import(&mut self, title: &str, detail: &str, date: Date) {
+        if self.upsert(None, title, detail, date) && let Some(task) = self.tasks.last_mut() {
+            task.done = steps::parse(&task.detail).1.iter().all(|s| s.done);
+        }
+    }
+
     pub fn toggle(&mut self, id: u64) {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
             task.done = !task.done;
@@ -173,6 +180,14 @@ mod tests {
         let task = &Data::load(&path).unwrap().tasks[0];
         assert_eq!((task.title.as_str(), task.detail.as_str()), ("Gọi lại cho ngân hàng", "Trước 16:00"));
         assert_eq!((task.date, task.done), (d("2027-01-06"), true));
+    }
+
+    #[test]
+    fn import_keeps_ticked_steps() {
+        let mut data = Data::default();
+        data.import("a", "- [x] 1\n- [ ] 2", d("2027-01-06"));
+        data.import("b", "- [x] 1", d("2027-01-06"));
+        assert_eq!(data.tasks.iter().map(|t| t.done).collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]

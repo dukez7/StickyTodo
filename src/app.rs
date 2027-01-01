@@ -1,13 +1,16 @@
 use crate::autostart;
 use crate::date::{Date, add_months, ms_to_midnight, rollover};
 use crate::form::{Form, edit_colors};
-use crate::layout::{self, HEADER, Hit, Layout, View};
+use crate::import::Import;
+use crate::layout::{self, HEADER, Hit, Layout, Rect, View};
 use crate::render::{Frame, Renderer, palette};
 use crate::steps::{self, Block};
 use crate::tray::{self, Tray};
 use crate::store::{Data, Paper, Settings};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -17,7 +20,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::Dialogs::*;
+use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::NIN_SELECT;
@@ -69,6 +73,10 @@ struct App {
     copied: Option<Hit>,
     /// Screen position of the menu to open
     wants_menu: Option<(i32, i32)>,
+    wants_file: bool,
+    tips: HWND,
+    /// Button and text the tooltip is set up for
+    tip: Option<(Rect, &'static str)>,
     tray: Tray,
     show_msg: u32,
     taskbar_msg: u32,
@@ -154,6 +162,11 @@ pub fn claim_instance(startup: bool) -> Option<HANDLE> {
     }
 }
 
+fn create_tips(hwnd: HWND) -> Result<HWND> {
+    let style = WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX);
+    unsafe { CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, None, style, 0, 0, 0, 0, Some(hwnd), None, None, None) }
+}
+
 pub fn run(path: PathBuf, startup: bool) -> Result<()> {
     let data = match Data::load(&path) {
         Ok(data) => data,
@@ -179,11 +192,11 @@ pub fn run(path: PathBuf, startup: bool) -> Result<()> {
 
         let today = Date::today();
         let view = View { today, selected: today, month: (today.y, today.m), calendar: false, form: false, tall_form: false, scroll: 0.0, hold: None,
-            expanded: vec![], note: None };
+            expanded: vec![], note: None, import: None };
         let renderer = Renderer::new(hwnd)?;
         let layout = layout::build(&data, &view, (320.0, 420.0), &|_, _, _| 0.0);
         let mut app = App { hwnd, path, data, view, layout, renderer, form: None, form_error: "",
-            mouse: None, pressed: None, focus: None, ticked: None, copied: None, wants_menu: None, tray: Tray::new(hwnd, instance.into())?,
+            mouse: None, pressed: None, focus: None, ticked: None, copied: None, wants_menu: None, wants_file: false, tips: create_tips(hwnd)?, tip: None, tray: Tray::new(hwnd, instance.into())?,
             show_msg: show_message(), taskbar_msg: RegisterWindowMessageW(w!("TaskbarCreated")), fitted: 0, message: None };
         if app.data.settings.pos.is_none() {
             let (left, top, width, _) = work_area(hwnd);
@@ -232,11 +245,52 @@ impl App {
         self.layout = self.build(self.client_size());
         self.view.scroll = self.layout.scroll;
         self.tray.set_tip(format!("StickyTodo: {}", self.data.count_label(self.view.today)));
-        if let (Some(form), Some(area)) = (&mut self.form, self.layout.form) {
-            form.place(layout::fields(area), scale(self.hwnd));
+        if let Some(form) = &mut self.form {
+            form.place(&self.layout.fields, scale(self.hwnd));
         }
+        self.update_tip();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn tip_text(&self, rect: Rect, hit: Hit) -> Option<&'static str> {
+        Some(match hit {
+            Hit::Add => "Thêm việc",
+            Hit::Import => "Nhập từ file .md",
+            Hit::Calendar if self.view.calendar => "Đóng lịch",
+            Hit::Calendar => "Mở lịch",
+            Hit::Pin if self.data.settings.pinned => "Bỏ ghim",
+            Hit::Pin => "Ghim trên cùng",
+            Hit::Menu => "Menu",
+            Hit::PrevMonth => "Tháng trước",
+            Hit::NextMonth => "Tháng sau",
+            // The wide one is the task's own text
+            Hit::Edit(_) if rect.w <= 28.0 => "Sửa",
+            Hit::Delete(_) => "Xoá",
+            Hit::Copy(..) => "Chép lệnh",
+            _ => return None,
+        })
+    }
+
+    /// Points the tooltip at the button under the mouse.
+    fn update_tip(&mut self) {
+        let under = self.mouse.and_then(|(x, y)| self.layout.hits.iter().find(|(r, _)| r.contains(x, y)));
+        let tip = under.and_then(|(rect, hit)| Some((*rect, self.tip_text(*rect, *hit)?)));
+        if tip == self.tip {
+            return;
+        }
+        self.tip = tip;
+        let mut info = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, hwnd: self.hwnd, uId: 1, ..Default::default() };
+        unsafe {
+            SendMessageW(self.tips, TTM_DELTOOLW, None, Some(LPARAM(&info as *const _ as isize)));
+            if let Some((r, text)) = tip {
+                let s = scale(self.hwnd);
+                let text = HSTRING::from(text);
+                info.lpszText = PWSTR(text.as_ptr() as *mut _);
+                info.rect = RECT { left: (r.x * s) as i32, top: (r.y * s) as i32, right: ((r.x + r.w) * s) as i32, bottom: ((r.y + r.h) * s) as i32 };
+                SendMessageW(self.tips, TTM_ADDTOOLW, None, Some(LPARAM(&info as *const _ as isize)));
+            }
         }
     }
 
@@ -351,6 +405,31 @@ impl App {
         }
     }
 
+    fn open_import(&mut self, path: &Path) {
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let text = match std::fs::read(path).map(String::from_utf8) {
+            Ok(Ok(text)) => text,
+            Ok(Err(_)) => return self.message = Some(format!("Không đọc được {file}: file không ở dạng UTF-8.")),
+            Err(e) => return self.message = Some(format!("Không đọc được {file}.\n{e}")),
+        };
+        let import = Import::new(&file, &text, &self.data);
+        if import.picks.is_empty() {
+            return self.message = Some("File này không có dòng \"- [ ]\" nào để nhập.".into());
+        }
+        self.close_form();
+        match Form::open_date(self.hwnd, self.view.selected) {
+            Ok(form) => {
+                self.form = Some(form);
+                self.view.form = true;
+                self.view.import = Some(import);
+                self.view.calendar = false;
+                self.view.scroll = 0.0;
+                self.refresh();
+            }
+            Err(e) => self.message = Some(format!("Không mở được ô chọn ngày.\n{e}")),
+        }
+    }
+
     /// Gives the detail box room for long text; returns whether its size changed.
     fn fit_form(&mut self) -> bool {
         let tall = self.form.as_ref().is_some_and(|f| f.is_long());
@@ -364,6 +443,7 @@ impl App {
             }
         }
         self.view.form = false;
+        self.view.import = None;
         self.view.tall_form = false;
         self.form_error = "";
     }
@@ -486,6 +566,19 @@ impl App {
 
     fn submit(&mut self) {
         let Some(form) = &self.form else { return };
+        if let Some(import) = &self.view.import {
+            if import.chosen() == 0 {
+                self.form_error = "Chọn ít nhất một phần";
+                return;
+            }
+            let day = form.date();
+            for pick in import.picks.iter().filter(|p| p.on) {
+                self.data.import(&pick.title, &pick.detail, day);
+            }
+            self.save();
+            self.view.month = (day.y, day.m);
+            return self.select(day);
+        }
         let (title, detail, date) = form.values();
         if self.data.upsert(form.id, &title, &detail, date) {
             self.save();
@@ -539,6 +632,13 @@ impl App {
                 self.save();
             }
             Hit::Add => self.open_form(None),
+            Hit::Import => self.wants_file = true,
+            Hit::Pick(i) => {
+                if let Some(pick) = self.view.import.as_mut().and_then(|import| import.picks.get_mut(i)) {
+                    pick.on = !pick.on;
+                }
+                self.form_error = "";
+            }
             Hit::Cancel => self.close_form(),
             Hit::Save => self.submit(),
             Hit::Field(_) => {}
@@ -580,7 +680,7 @@ impl App {
         self.save();
         self.refresh();
         if let Some(form) = &self.form {
-            for hwnd in form.fields {
+            for &hwnd in &form.fields {
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
@@ -607,7 +707,7 @@ impl App {
         unsafe {
             let _ = SetFocus(Some(target));
         }
-        let in_list = matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Delete(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Copy(..));
+        let in_list = matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Delete(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Copy(..) | Hit::Pick(_));
         if in_list {
             let list = self.layout.list;
             let below = (at.y + at.h - list.y - list.h).max(0.0);
@@ -651,6 +751,7 @@ impl App {
             }
         }
         self.mouse = at;
+        self.update_tip();
         if changed {
             self.redraw();
         }
@@ -673,6 +774,15 @@ impl App {
 
     /// Returns None for messages that need default handling.
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let handled = self.dispatch(msg, wp, lp);
+        if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
+            let event = MSG { hwnd: self.hwnd, message: msg, wParam: wp, lParam: lp, ..Default::default() };
+            unsafe { SendMessageW(self.tips, TTM_RELAYEVENT, None, Some(LPARAM(&event as *const _ as isize))) };
+        }
+        handled
+    }
+
+    fn dispatch(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_PAINT => {
                 unsafe {
@@ -780,15 +890,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 /// Runs what opens a modal loop, which must not happen while APP is borrowed.
 fn after_event(hwnd: HWND) {
-    let (message, menu) = APP.with(|app| match app.try_borrow_mut().as_deref_mut() {
+    let (message, menu, file) = APP.with(|app| match app.try_borrow_mut().as_deref_mut() {
         Ok(Some(app)) => {
             let menu = app.wants_menu.take().map(|at| (app.data.settings.clone(), at));
-            (app.message.take(), menu)
+            (app.message.take(), menu, std::mem::take(&mut app.wants_file))
         }
-        _ => (None, None),
+        _ => (None, None, false),
     });
     if let Some(text) = message {
         report(Some(hwnd), &text);
+    }
+    if file && let Some(path) = pick_file(hwnd) {
+        APP.with_borrow_mut(|app| {
+            if let Some(app) = app {
+                app.open_import(&path);
+            }
+        });
+        after_event(hwnd);
     }
     let Some((settings, at)) = menu else { return };
     match show_menu(hwnd, &settings, at) {
@@ -815,6 +933,22 @@ fn after_event(hwnd: HWND) {
             after_event(hwnd);
         }
     }
+}
+
+fn pick_file(hwnd: HWND) -> Option<PathBuf> {
+    let mut path = vec![0u16; 32768];
+    let mut options = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: w!("Markdown (*.md)\0*.md;*.markdown;*.txt\0"),
+        lpstrFile: PWSTR(path.as_mut_ptr()),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    let picked = unsafe { GetOpenFileNameW(&mut options) }.as_bool();
+    let len = path.iter().position(|c| *c == 0)?;
+    picked.then(|| PathBuf::from(OsString::from_wide(&path[..len])))
 }
 
 /// Returns the chosen command, or 0.

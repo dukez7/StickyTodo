@@ -1,4 +1,5 @@
 use crate::date::{Date, days_in_month};
+use crate::import::Import;
 use crate::steps::{self, Block};
 use crate::store::Data;
 
@@ -7,6 +8,7 @@ const ADD_AREA: f32 = 42.0;
 const FORM_AREA: f32 = 150.0;
 /// Extra height of the detail box while it holds more than two lines
 const TALL: f32 = 100.0;
+const IMPORT_AREA: f32 = 100.0;
 const BUTTON: f32 = 28.0;
 const DAY_HEIGHT: f32 = 36.0;
 
@@ -55,7 +57,10 @@ pub enum Hit {
     /// Command number n of an open note, or of the text before the steps (no line)
     Copy(u64, Option<usize>, usize),
     Add,
-    /// Native form control: 0 title, 1 detail, 2 date
+    Import,
+    /// Checkbox of a section in the import list
+    Pick(usize),
+    /// Native form control, by its place in the form
     Field(usize),
     Cancel,
     Save,
@@ -88,6 +93,8 @@ pub struct View {
     pub expanded: Vec<u64>,
     /// The one open note: task and step line
     pub note: Option<(u64, usize)>,
+    /// Shown in place of the day's tasks; `form` is set too
+    pub import: Option<Import>,
 }
 
 pub struct Row {
@@ -113,6 +120,13 @@ pub struct NoteRow {
     pub code: bool,
 }
 
+/// A section in the import list, in its own order
+pub struct PickRow {
+    pub rect: Rect,
+    pub title: Rect,
+    pub label: Rect,
+}
+
 pub struct Layout {
     /// Visible targets only
     pub hits: Vec<(Rect, Hit)>,
@@ -121,9 +135,12 @@ pub struct Layout {
     pub rows: Vec<Row>,
     pub steps: Vec<StepRow>,
     pub notes: Vec<NoteRow>,
+    pub picks: Vec<PickRow>,
     pub list: Rect,
     pub calendar: Option<Rect>,
     pub form: Option<Rect>,
+    /// Boxes of the native form controls, borders included
+    pub fields: Vec<Rect>,
     pub scroll: f32,
     pub max_scroll: f32,
     pub wanted_height: f32,
@@ -153,9 +170,11 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
         rows: vec![],
         steps: vec![],
         notes: vec![],
+        picks: vec![],
         list: Rect::new(0.0, HEADER, w, 0.0),
         calendar: None,
         form: None,
+        fields: vec![],
         scroll: 0.0,
         max_scroll: 0.0,
         wanted_height: HEADER,
@@ -175,7 +194,17 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
 
     let mut targets = vec![];
     let mut content = 0.0;
-    for task in data.for_day(view.selected, view.hold) {
+    for (i, pick) in view.import.iter().flat_map(|import| &import.picks).enumerate() {
+        let width = w - 60.0;
+        let title = Rect::new(46.0, content + 6.0, width, measure(&pick.title, Style::Title, width));
+        let label = Rect::new(46.0, title.y + title.h, width, measure(&pick.label, Style::Detail, width));
+        let rect = Rect::new(8.0, content, w - 16.0, title.h + label.h + 12.0);
+        targets.push((rect, Hit::Pick(i)));
+        content += rect.h;
+        l.picks.push(PickRow { rect, title, label });
+    }
+    let tasks = if view.import.is_some() { vec![] } else { data.for_day(view.selected, view.hold) };
+    for task in tasks {
         let (intro, steps) = steps::parse(&task.detail);
         let text_width = if steps.is_empty() { w - 96.0 } else { w - 126.0 };
         let (title_style, detail_style) = if task.done { (Style::DoneTitle, Style::DoneDetail) } else { (Style::Title, Style::Detail) };
@@ -224,12 +253,16 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
         });
     }
 
-    let form_area = if view.tall_form { FORM_AREA + TALL } else { FORM_AREA };
+    let form_area = match view.import {
+        Some(_) => IMPORT_AREA,
+        None if view.tall_form => FORM_AREA + TALL,
+        None => FORM_AREA,
+    };
     let bottom = if view.form { form_area } else { ADD_AREA };
     l.list = Rect::new(0.0, top, w, content.min((h - top - bottom).max(0.0)));
     l.max_scroll = content - l.list.h;
     l.scroll = view.scroll.clamp(0.0, l.max_scroll);
-    l.wanted_height = top + content.min(160.0) + bottom;
+    l.wanted_height = top + content.min(if view.import.is_some() { 320.0 } else { 160.0 }) + bottom;
 
     let (list, offset) = (l.list, top - l.scroll);
     for row in &mut l.rows {
@@ -246,6 +279,11 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
     for note in &mut l.notes {
         note.rect.y += offset;
     }
+    for pick in &mut l.picks {
+        for rect in [&mut pick.rect, &mut pick.title, &mut pick.label] {
+            rect.y += offset;
+        }
+    }
     for (mut rect, hit) in targets {
         rect.y += offset;
         l.order.push((rect, hit));
@@ -256,15 +294,19 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
 
     let y = l.list.y + l.list.h;
     if view.form {
-        l.form = Some(Rect::new(0.0, y, w, form_area));
+        let form = Rect::new(0.0, y, w, form_area);
+        l.form = Some(form);
+        l.fields = if view.import.is_some() { vec![Rect::new(108.0, y + 8.0, w - 122.0, 28.0)] } else { fields(form) };
         let buttons = y + form_area - 42.0;
-        for (i, rect) in fields(l.form.unwrap()).into_iter().enumerate() {
+        for (i, rect) in l.fields.clone().into_iter().enumerate() {
             l.push(rect, Hit::Field(i));
         }
-        l.push(Rect::new(w - 122.0, buttons, 52.0, BUTTON), Hit::Cancel);
-        l.push(Rect::new(w - 66.0, buttons, 52.0, BUTTON), Hit::Save);
+        let save = if view.import.is_some() { 104.0 } else { 52.0 };
+        l.push(Rect::new(w - save - 70.0, buttons, 52.0, BUTTON), Hit::Cancel);
+        l.push(Rect::new(w - save - 14.0, buttons, save, BUTTON), Hit::Save);
     } else {
-        l.push(Rect::new(10.0, y + 4.0, 112.0, BUTTON), Hit::Add);
+        l.push(Rect::new(10.0, y + 4.0, BUTTON, BUTTON), Hit::Add);
+        l.push(Rect::new(w - 38.0, y + 4.0, BUTTON, BUTTON), Hit::Import);
     }
     l
 }
@@ -315,10 +357,10 @@ fn notes(l: &mut Layout, targets: &mut Vec<(Rect, Hit)>, content: &mut f32, bloc
 /// Room left of the text, and right of it for the copy icon
 pub const CODE_PAD: f32 = 8.0 + 30.0;
 
-/// Title, detail and date boxes, borders included.
-pub fn fields(form: Rect) -> [Rect; 3] {
+/// Title, detail and date boxes.
+fn fields(form: Rect) -> Vec<Rect> {
     let w = form.w - 28.0;
-    [
+    vec![
         Rect::new(14.0, form.y + 8.0, w, 28.0),
         Rect::new(14.0, form.y + 56.0, w, form.h - 104.0),
         Rect::new(14.0, form.y + form.h - 42.0, w - 114.0, 28.0),
@@ -364,7 +406,7 @@ mod tests {
 
     fn view(calendar: bool, scroll: f32) -> View {
         let today = d("2027-01-01");
-        View { today, selected: today, month: (2027, 1), calendar, form: false, tall_form: false, scroll, hold: None, expanded: vec![], note: None }
+        View { today, selected: today, month: (2027, 1), calendar, form: false, tall_form: false, scroll, hold: None, expanded: vec![], note: None, import: None }
     }
 
     fn data(titles: &[String]) -> Data {
@@ -443,6 +485,19 @@ mod tests {
         let l = lay(&data, &v);
         assert!(l.wanted_height > 600.0);
         assert!(l.form.is_some() && !l.order.iter().any(|(_, h)| *h == Hit::Add));
+    }
+
+    #[test]
+    fn import_replaces_the_list() {
+        let data = data(&["x".into()]);
+        let mut v = view(false, 0.0);
+        v.form = true;
+        v.import = Some(Import::new("a.md", &"## x\n- [ ] y\n".repeat(30), &data));
+        let l = lay(&data, &v);
+        assert!(l.rows.is_empty() && l.picks.len() == 30 && l.max_scroll > 0.0);
+        assert_eq!(l.order.iter().filter(|(_, h)| matches!(h, Hit::Field(_))).count(), 1);
+        assert!(l.hits.iter().any(|(r, h)| *h == Hit::Save && r.y + r.h <= 420.0));
+        assert!(!l.order.iter().any(|(_, h)| matches!(h, Hit::Add | Hit::Import)));
     }
 
     #[test]

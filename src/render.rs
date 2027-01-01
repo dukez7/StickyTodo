@@ -271,8 +271,16 @@ impl Painter<'_> {
         let Frame { data, view, layout, .. } = self.frame;
         let f = &self.r.formats;
         let w = layout.list.w;
-        self.write(&view.selected.heading(view.today), &f.title, &self.text, Rect::new(14.0, 6.0, w - 112.0, 22.0))?;
-        self.write(&data.count_label(view.selected), &f.detail, &self.muted, Rect::new(14.0, 28.0, w - 112.0, 18.0))?;
+        let (heading, label) = match &view.import {
+            Some(import) => ("Nhập từ file .md".into(), import.file.clone()),
+            None => (view.selected.heading(view.today), data.count_label(view.selected)),
+        };
+        self.write(&heading, &f.title, &self.text, Rect::new(14.0, 6.0, w - 112.0, 22.0))?;
+        let label_rect = Rect::new(14.0, 28.0, w - 112.0, 18.0);
+        unsafe { self.t.PushAxisAlignedClip(&d2d(label_rect), D2D1_ANTIALIAS_MODE_ALIASED) };
+        let written = self.write(&label, &f.detail, &self.muted, label_rect);
+        unsafe { self.t.PopAxisAlignedClip() };
+        written?;
 
         if let Some(c) = layout.calendar {
             self.rule(c.y, w);
@@ -294,6 +302,9 @@ impl Painter<'_> {
             self.control(*rect, *hit, hover == Some(*hit))?;
         }
         if let Some(form) = layout.form {
+            if view.import.is_some() {
+                self.write("Đặt cho ngày", &f.detail, &self.text, Rect::new(14.0, form.y + 13.0, 94.0, 18.0))?;
+            }
             self.write(self.frame.form_error, &f.detail, &self.text, Rect::new(14.0, form.y + 37.0, w - 28.0, 18.0))?;
         }
         Ok(())
@@ -327,6 +338,14 @@ impl Painter<'_> {
                 let progress = self.frame.strike.filter(|s| s.0 == task.id).map_or(1.0, |s| s.1);
                 self.strike(&title, utf16_len(&task.title), row.title, progress)?;
             }
+        }
+        for (i, (row, pick)) in layout.picks.iter().zip(self.frame.view.import.iter().flat_map(|import| &import.picks)).enumerate() {
+            if hover == Some(Hit::Pick(i)) {
+                unsafe { self.t.FillRoundedRectangle(&rounded(row.rect, 4.0), &self.line) };
+            }
+            self.checkbox(Rect::new(14.0, row.rect.y + 9.0, 18.0, 18.0), pick.on);
+            self.write(&pick.title, &self.r.formats.title, &self.text, row.title)?;
+            self.write(&pick.label, &self.r.formats.detail, if hover == Some(Hit::Pick(i)) { &self.text } else { &self.muted }, row.label)?;
         }
         for step in &layout.steps {
             self.checkbox(step.check, step.done);
@@ -394,7 +413,7 @@ impl Painter<'_> {
         };
         let pencil = matches!(hit, Hit::Edit(_)) && r.w <= 28.0;
         let is_row = matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Delete(_) | Hit::Expand(_));
-        if (pressed || hover) && (pencil || !matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Field(_))) {
+        if (pressed || hover) && (pencil || !matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Pick(_) | Hit::Field(_))) {
             unsafe { self.t.FillRoundedRectangle(&rounded(if matches!(hit, Hit::Day(_)) { inset(r, 1.0) } else { r }, 4.0), &self.line) };
         }
         let strong = if pressed || hover { &self.text } else { &self.muted };
@@ -416,16 +435,21 @@ impl Painter<'_> {
             }
             Hit::Today => self.write("Hôm nay", &f.button, &self.text, r)?,
             Hit::Cancel => self.write("Huỷ", &f.button, &self.text, r)?,
-            Hit::Save => self.write("Lưu", &f.button, &self.text, r)?,
-            Hit::Add => {
-                self.write("\u{E710}", &f.icon, strong, Rect { w: 32.0, ..r })?;
-                self.write("Thêm việc", &f.button, &self.text, Rect::new(r.x + 28.0, r.y, r.w - 36.0, r.h))?;
+            Hit::Save => {
+                let text = match &view.import {
+                    Some(import) if import.chosen() > 0 => format!("Nhập {} việc", import.chosen()),
+                    Some(_) => "Nhập".into(),
+                    None => "Lưu".into(),
+                };
+                self.write(&text, &f.button, &self.text, r)?;
             }
+            Hit::Import => icon("\u{E8B5}")?,
+            Hit::Add => icon("\u{E710}")?,
             Hit::Day(d) => self.day(r, d)?,
             Hit::Field(_) => unsafe {
                 self.t.DrawRoundedRectangle(&rounded(inset(r, 0.5), 4.0), &self.muted, 1.0, None);
             },
-            Hit::Check(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) => {}
+            Hit::Check(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Pick(_) => {}
         }
         if self.frame.focus == Some(hit) && !matches!(hit, Hit::Field(_)) {
             let by = if is_row { 0.0 } else { 1.0 };

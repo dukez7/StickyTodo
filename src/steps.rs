@@ -75,7 +75,7 @@ fn push_line(note: &mut Vec<Block>, text: &str) {
     note.extend(command.map(|c| Block::Code(c.into())));
 }
 
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.replace("**", "").replace('`', "").trim().to_string()
 }
 
