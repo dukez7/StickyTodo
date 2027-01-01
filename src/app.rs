@@ -4,6 +4,7 @@ use crate::form::{Form, edit_colors};
 use crate::layout::{self, HEADER, Hit, Layout, View};
 use crate::render::{Frame, Renderer, palette};
 use crate::steps::{self, Block};
+use crate::tray::{self, Tray};
 use crate::store::{Data, Paper, Settings};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
@@ -46,6 +48,7 @@ enum Command {
     Autostart,
     ClearDone,
     Hide,
+    Show,
     Quit,
 }
 
@@ -64,8 +67,11 @@ struct App {
     focus: Option<Hit>,
     ticked: Option<(u64, Instant)>,
     copied: Option<Hit>,
-    wants_menu: bool,
+    /// Screen position of the menu to open
+    wants_menu: Option<(i32, i32)>,
+    tray: Tray,
     show_msg: u32,
+    taskbar_msg: u32,
     /// Height the window was last given, in pixels; differs after a manual resize
     fitted: i32,
     /// Shown in a message box once APP is no longer borrowed
@@ -177,7 +183,8 @@ pub fn run(path: PathBuf, startup: bool) -> Result<()> {
         let renderer = Renderer::new(hwnd)?;
         let layout = layout::build(&data, &view, (320.0, 420.0), &|_, _, _| 0.0);
         let mut app = App { hwnd, path, data, view, layout, renderer, form: None, form_error: "",
-            mouse: None, pressed: None, focus: None, ticked: None, copied: None, wants_menu: false, show_msg: show_message(), fitted: 0, message: None };
+            mouse: None, pressed: None, focus: None, ticked: None, copied: None, wants_menu: None, tray: Tray::new(hwnd, instance.into())?,
+            show_msg: show_message(), taskbar_msg: RegisterWindowMessageW(w!("TaskbarCreated")), fitted: 0, message: None };
         if app.data.settings.pos.is_none() {
             let (left, top, width, _) = work_area(hwnd);
             let s = scale(hwnd);
@@ -185,6 +192,7 @@ pub fn run(path: PathBuf, startup: bool) -> Result<()> {
         }
         app.pin();
         app.refresh();
+        app.tray.add();
         let _ = autostart::set(app.data.settings.autostart);
         let show = !startup || app.data.has_open(today);
         APP.set(Some(app));
@@ -223,6 +231,7 @@ impl App {
     fn relayout(&mut self) {
         self.layout = self.build(self.client_size());
         self.view.scroll = self.layout.scroll;
+        self.tray.set_tip(format!("StickyTodo: {}", self.data.count_label(self.view.today)));
         if let (Some(form), Some(area)) = (&mut self.form, self.layout.form) {
             form.place(layout::fields(area), scale(self.hwnd));
         }
@@ -395,15 +404,22 @@ impl App {
         }
     }
 
-    fn summon(&mut self) {
+    /// Brings the note up: as it was when merely covered, at today when hidden.
+    fn summon(&mut self, reset: bool) {
         self.check_day();
-        if !self.view.form {
+        let hidden = !unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        if (reset || hidden) && !self.view.form {
             self.view.calendar = false;
             self.go_today();
         }
         self.refresh();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
+            if !self.data.settings.pinned {
+                // Raises the note even when Windows refuses to hand over the foreground
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                self.pin();
+            }
             let _ = SetForegroundWindow(self.hwnd);
         }
     }
@@ -494,7 +510,11 @@ impl App {
                 self.pin();
                 self.save();
             }
-            Hit::Menu => self.wants_menu = true,
+            Hit::Menu => {
+                let (rc, s) = (window_rect(self.hwnd), scale(self.hwnd));
+                let at = self.layout.hits.iter().find(|(_, h)| *h == Hit::Menu).map(|(r, _)| (r.x + r.w, r.y + r.h));
+                self.wants_menu = at.map(|(x, y)| (rc.left + (x * s) as i32, rc.top + (y * s) as i32));
+            }
             Hit::PrevMonth => self.view.month = add_months(self.view.month.0, self.view.month.1, -1),
             Hit::NextMonth => self.view.month = add_months(self.view.month.0, self.view.month.1, 1),
             Hit::Today => self.go_today(),
@@ -555,7 +575,7 @@ impl App {
                 self.close_form();
             }
         } else {
-            return;
+            return self.summon(false);
         }
         self.save();
         self.refresh();
@@ -698,7 +718,13 @@ impl App {
                 return Some(LRESULT(1));
             }
             WM_DISPLAYCHANGE => self.refresh(),
-            m if m == self.show_msg => self.summon(),
+            m if m == self.show_msg => self.summon(true),
+            m if m == self.taskbar_msg => self.tray.add(),
+            tray::MESSAGE => match lp.0 as u32 & 0xFFFF {
+                NIN_SELECT | tray::KEY_SELECT => self.summon(false),
+                WM_CONTEXTMENU => self.wants_menu = Some(point(LPARAM(wp.0 as isize))),
+                _ => {}
+            },
             WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
                 if self.fit_form() {
                     self.refresh();
@@ -736,6 +762,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             return result;
         }
         WM_DESTROY => unsafe {
+            drop(APP.take());
             PostQuitMessage(0);
             return LRESULT(0);
         },
@@ -755,10 +782,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 fn after_event(hwnd: HWND) {
     let (message, menu) = APP.with(|app| match app.try_borrow_mut().as_deref_mut() {
         Ok(Some(app)) => {
-            let menu = std::mem::take(&mut app.wants_menu).then(|| {
-                let anchor = app.layout.hits.iter().find(|(_, h)| *h == Hit::Menu).map_or((0.0, 0.0), |(r, _)| (r.x + r.w, r.y + r.h));
-                (app.data.settings.clone(), anchor)
-            });
+            let menu = app.wants_menu.take().map(|at| (app.data.settings.clone(), at));
             (app.message.take(), menu)
         }
         _ => (None, None),
@@ -766,8 +790,8 @@ fn after_event(hwnd: HWND) {
     if let Some(text) = message {
         report(Some(hwnd), &text);
     }
-    let Some((settings, anchor)) = menu else { return };
-    match show_menu(hwnd, &settings, anchor) {
+    let Some((settings, at)) = menu else { return };
+    match show_menu(hwnd, &settings, at) {
         0 => {}
         id if id == Command::Hide as i32 => unsafe {
             APP.with_borrow_mut(|app| {
@@ -794,7 +818,7 @@ fn after_event(hwnd: HWND) {
 }
 
 /// Returns the chosen command, or 0.
-fn show_menu(hwnd: HWND, settings: &Settings, anchor: (f32, f32)) -> i32 {
+fn show_menu(hwnd: HWND, settings: &Settings, (x, y): (i32, i32)) -> i32 {
     unsafe {
         let (Ok(menu), Ok(papers)) = (CreatePopupMenu(), CreatePopupMenu()) else { return 0 };
         let add = |menu: HMENU, id: Command, text: PCWSTR, checked: bool| {
@@ -808,10 +832,11 @@ fn show_menu(hwnd: HWND, settings: &Settings, anchor: (f32, f32)) -> i32 {
         add(menu, Command::Autostart, w!("Chạy cùng Windows"), settings.autostart);
         add(menu, Command::ClearDone, w!("Xoá việc đã xong"), false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(menu, Command::Hide, w!("Ẩn"), false);
+        let visible = IsWindowVisible(hwnd).as_bool();
+        add(menu, if visible { Command::Hide } else { Command::Show }, if visible { w!("Ẩn") } else { w!("Hiện") }, false);
         add(menu, Command::Quit, w!("Thoát"), false);
-        let (rc, s) = (window_rect(hwnd), scale(hwnd));
-        let (x, y) = (rc.left + (anchor.0 * s) as i32, rc.top + (anchor.1 * s) as i32);
+        // Without this a menu opened from the tray would not close on a click elsewhere
+        let _ = SetForegroundWindow(hwnd);
         let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, x, y, None, hwnd, None);
         let _ = DestroyMenu(menu);
         chosen.0

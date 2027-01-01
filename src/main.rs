@@ -8,6 +8,7 @@ mod layout;
 mod render;
 mod steps;
 mod store;
+mod tray;
 
 use std::path::PathBuf;
 
