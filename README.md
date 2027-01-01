@@ -7,6 +7,7 @@
   <a href="https://github.com/dukez7/StickyTodo/releases"><img src="https://img.shields.io/github/downloads/dukez7/StickyTodo/total?label=downloads&color=6B5500" alt="Số lượt tải"></a>
   <img src="https://img.shields.io/badge/Windows-11_x64-0078D4" alt="Windows 11 x64">
   <img src="https://img.shields.io/badge/Rust-2024-B7410E?logo=rust" alt="Rust 2024">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2E7D32" alt="Giấy phép MIT"></a>
 </p>
 
 Giấy nhớ todo cho Windows 11, viết bằng Rust với Win32 và Direct2D. Bật máy vào ngày có việc thì giấy nhớ hiện trên desktop với việc của hôm đó. Ngày không có việc thì app chạy ẩn. Bấm icon giấy nhớ ở khay hệ thống (mũi tên ^ cạnh đồng hồ) để gọi giấy nhớ lên, kể cả khi nó bị cửa sổ khác che.
@@ -54,6 +55,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 Danh sách nằm ở `%LOCALAPPDATA%\StickyTodo\data.json`, dạng chữ thường, không mã hoá. Đừng lưu mật khẩu hay token trong đó.
 
-## Giấy phép font
+## Giấy phép
+
+Mã nguồn theo giấy phép [MIT](LICENSE).
 
 Chữ viết tay dùng font [Patrick Hand](https://fonts.google.com/specimen/Patrick+Hand), giấy phép SIL Open Font License 1.1 (`assets/OFL.txt`).
