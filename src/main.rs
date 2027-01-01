@@ -1,5 +1,6 @@
 mod app;
 mod date;
+mod form;
 mod layout;
 mod render;
 mod store;

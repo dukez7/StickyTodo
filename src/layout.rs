@@ -27,7 +27,7 @@ impl Rect {
     fn clip_y(self, to: Rect) -> Option<Rect> {
         let top = self.y.max(to.y);
         let bottom = (self.y + self.h).min(to.y + to.h);
-        (bottom > top).then(|| Rect { y: top, h: bottom - top, ..self })
+        (bottom > top).then_some(Rect { y: top, h: bottom - top, ..self })
     }
 }
 
@@ -143,7 +143,7 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: &dyn Fn(&str, 
     l.list = Rect::new(0.0, top, w, content.min((h - top - bottom).max(0.0)));
     l.max_scroll = content - l.list.h;
     l.scroll = view.scroll.clamp(0.0, l.max_scroll);
-    l.wanted_height = top + content.min(60.0) + bottom;
+    l.wanted_height = top + content.min(160.0) + bottom;
 
     let (list, offset) = (l.list, top - l.scroll);
     for row in &mut l.rows {
@@ -303,10 +303,10 @@ mod tests {
     fn panels_ask_for_more_height() {
         let data = data(&vec!["x".to_string(); 5]);
         let mut v = view(true, 0.0);
-        assert!(lay(&data, &v).wanted_height > 340.0);
+        assert!(lay(&data, &v).wanted_height > 480.0);
         v.form = true;
         let l = lay(&data, &v);
-        assert!(l.wanted_height > 480.0);
+        assert!(l.wanted_height > 600.0);
         assert!(l.form.is_some() && !l.order.contains(&Hit::Add));
     }
 

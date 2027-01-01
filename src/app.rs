@@ -1,13 +1,16 @@
-use crate::date::Date;
-use crate::layout::{self, HEADER, Hit, Layout, Rect, View};
-use crate::render::{Frame, Renderer};
-use crate::store::Data;
+use crate::date::{Date, add_months};
+use crate::form::{Form, edit_colors};
+use crate::layout::{self, HEADER, Hit, Layout, View};
+use crate::render::{Frame, Renderer, palette};
+use crate::store::{Data, Paper, Settings};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -17,6 +20,24 @@ thread_local! {
     // Win32 re-enters wndproc from calls made while this is borrowed; such messages get default handling.
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static FOLDED: Cell<bool> = const { Cell::new(false) };
+    static PAPER: Cell<Paper> = const { Cell::new(Paper::Yellow) };
+    static EDIT_BRUSH: Cell<(u32, HBRUSH)> = const { Cell::new((0, HBRUSH(std::ptr::null_mut()))) };
+}
+
+const TICK_TIMER: usize = 1;
+const STRIKE: Duration = Duration::from_millis(300);
+const HOLD: Duration = Duration::from_millis(450);
+
+#[derive(Clone, Copy)]
+enum Command {
+    Yellow = 1,
+    Light,
+    Dark,
+    Fold,
+    Autostart,
+    ClearDone,
+    Hide,
+    Quit,
 }
 
 struct App {
@@ -26,7 +47,14 @@ struct App {
     view: View,
     layout: Layout,
     renderer: Renderer,
+    form: Option<Form>,
+    form_error: &'static str,
     mouse: Option<(f32, f32)>,
+    pressed: Option<Hit>,
+    /// Keyboard focus; a mouse click clears it
+    focus: Option<Hit>,
+    ticked: Option<(u64, Instant)>,
+    wants_menu: bool,
     /// Height the window was last given, in pixels; differs after a manual resize
     fitted: i32,
     /// Shown in a message box once APP is no longer borrowed
@@ -92,7 +120,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         let view = View { today, selected: today, month: (today.y, today.m), calendar: false, form: false, scroll: 0.0, hold: None };
         let renderer = Renderer::new(hwnd)?;
         let layout = layout::build(&data, &view, (320.0, 420.0), &|_, _, _, _| 0.0);
-        let mut app = App { hwnd, path, data, view, layout, renderer, mouse: None, fitted: 0, message: None };
+        let mut app = App { hwnd, path, data, view, layout, renderer, form: None, form_error: "",
+            mouse: None, pressed: None, focus: None, ticked: None, wants_menu: false, fitted: 0, message: None };
         if app.data.settings.pos.is_none() {
             let (left, top, width, _) = work_area(hwnd);
             let s = scale(hwnd);
@@ -105,6 +134,10 @@ pub fn run(path: PathBuf) -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_KEYDOWN && APP.with_borrow_mut(|a| a.as_mut().is_some_and(|a| a.key(msg.hwnd, VIRTUAL_KEY(msg.wParam.0 as u16)))) {
+                after_event(hwnd);
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -129,6 +162,9 @@ impl App {
     fn relayout(&mut self) {
         self.layout = self.build(self.client_size());
         self.view.scroll = self.layout.scroll;
+        if let (Some(form), Some(area)) = (&mut self.form, self.layout.form) {
+            form.place(layout::fields(area), scale(self.hwnd));
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -138,6 +174,7 @@ impl App {
     fn refresh(&mut self) {
         let settings = &self.data.settings;
         FOLDED.set(settings.folded);
+        PAPER.set(settings.paper);
         let s = scale(self.hwnd);
         let work = work_area(self.hwnd);
         let wanted = self.build(settings.size).wanted_height;
@@ -208,9 +245,9 @@ impl App {
             view: &self.view,
             layout: &self.layout,
             mouse: self.mouse,
-            focus: None,
-            strike: None,
-            form_error: "",
+            focus: self.focus,
+            strike: self.ticked.map(|(id, at)| (id, (at.elapsed().as_secs_f32() / STRIKE.as_secs_f32()).min(1.0))),
+            form_error: self.form_error,
         };
         if self.renderer.draw(&frame).is_err() {
             unsafe {
@@ -219,8 +256,247 @@ impl App {
         }
     }
 
+    fn to_dip(&self, lp: LPARAM) -> (f32, f32) {
+        let ((x, y), s) = (point(lp), scale(self.hwnd));
+        (x as f32 / s, y as f32 / s)
+    }
+
+    fn redraw(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn open_form(&mut self, id: Option<u64>) {
+        self.close_form();
+        let task = self.data.tasks.iter().find(|t| Some(t.id) == id);
+        match Form::open(self.hwnd, task, self.view.selected) {
+            Ok(form) => {
+                self.form = Some(form);
+                self.view.form = true;
+            }
+            Err(e) => self.message = Some(format!("Không mở được ô nhập việc.\n{e}")),
+        }
+    }
+
+    fn close_form(&mut self) {
+        if self.form.take().is_some() {
+            unsafe {
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        }
+        self.view.form = false;
+        self.form_error = "";
+    }
+
+    fn select(&mut self, day: Date) {
+        self.close_form();
+        self.view.selected = day;
+        self.view.scroll = 0.0;
+        self.end_hold();
+    }
+
+    fn go_today(&mut self) {
+        let today = self.view.today;
+        self.view.month = (today.y, today.m);
+        self.select(today);
+    }
+
+    fn end_hold(&mut self) {
+        self.view.hold = None;
+        self.ticked = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TICK_TIMER);
+        }
+    }
+
+    fn toggle(&mut self, id: u64) {
+        self.end_hold();
+        self.data.toggle(id);
+        self.save();
+        let mut animate = BOOL(1);
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as *mut _), Default::default());
+            if animate.as_bool() {
+                self.view.hold = Some(id);
+                self.ticked = Some((id, Instant::now()));
+                SetTimer(Some(self.hwnd), TICK_TIMER, 16, None);
+            }
+        }
+    }
+
+    fn submit(&mut self) {
+        let Some(form) = &self.form else { return };
+        let (title, detail, date) = form.values();
+        if self.data.upsert(form.id, &title, &detail, date) {
+            self.save();
+            self.close_form();
+        } else {
+            self.form_error = "Nhập tiêu đề trước đã";
+            unsafe {
+                let _ = SetFocus(Some(form.fields[0]));
+            }
+        }
+    }
+
+    fn act(&mut self, hit: Hit) {
+        match hit {
+            Hit::Calendar => {
+                self.view.calendar = !self.view.calendar || self.data.settings.folded;
+                self.data.settings.folded = false;
+                self.go_today();
+            }
+            Hit::Pin => {
+                self.data.settings.pinned = !self.data.settings.pinned;
+                self.pin();
+                self.save();
+            }
+            Hit::Menu => self.wants_menu = true,
+            Hit::PrevMonth => self.view.month = add_months(self.view.month.0, self.view.month.1, -1),
+            Hit::NextMonth => self.view.month = add_months(self.view.month.0, self.view.month.1, 1),
+            Hit::Today => self.go_today(),
+            Hit::Day(day) => self.select(day),
+            Hit::Check(id) => self.toggle(id),
+            Hit::Edit(id) => self.open_form(Some(id)),
+            Hit::Delete(id) => {
+                if self.form.as_ref().is_some_and(|f| f.id == Some(id)) {
+                    self.close_form();
+                }
+                self.data.tasks.retain(|t| t.id != id);
+                self.save();
+            }
+            Hit::Add => self.open_form(None),
+            Hit::Cancel => self.close_form(),
+            Hit::Save => self.submit(),
+            Hit::Field(_) => {}
+        }
+        self.refresh();
+        if self.focus.is_some_and(|f| !self.layout.order.contains(&f)) {
+            self.focus = None;
+        }
+    }
+
+    fn command(&mut self, id: i32) {
+        let is = |c: Command| id == c as i32;
+        if is(Command::Yellow) {
+            self.data.settings.paper = Paper::Yellow;
+        } else if is(Command::Light) {
+            self.data.settings.paper = Paper::Light;
+        } else if is(Command::Dark) {
+            self.data.settings.paper = Paper::Dark;
+        } else if is(Command::Fold) {
+            self.close_form();
+            self.view.calendar = false;
+            self.go_today();
+            self.data.settings.folded = !self.data.settings.folded;
+        } else if is(Command::Autostart) {
+            self.data.settings.autostart = !self.data.settings.autostart;
+        } else if is(Command::ClearDone) {
+            self.end_hold();
+            self.data.clear_done(self.view.selected);
+            if self.form.as_ref().is_some_and(|f| f.id.is_some_and(|id| !self.data.tasks.iter().any(|t| t.id == id))) {
+                self.close_form();
+            }
+        } else {
+            return;
+        }
+        self.save();
+        self.refresh();
+        if let Some(form) = &self.form {
+            for hwnd in form.fields {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+            }
+        }
+    }
+
+    fn move_focus(&mut self, back: bool) {
+        let focused = unsafe { GetFocus() };
+        let field = self.form.as_ref().and_then(|f| f.fields.iter().position(|h| *h == focused || unsafe { GetParent(focused) }.is_ok_and(|p| p == *h)));
+        let current = field.map(Hit::Field).or(self.focus);
+        let order = &self.layout.order;
+        let next = match current.and_then(|c| order.iter().position(|h| *h == c)) {
+            Some(i) => (i + if back { order.len() - 1 } else { 1 }) % order.len(),
+            None if back => order.len() - 1,
+            None => 0,
+        };
+        let hit = order[next];
+        self.focus = Some(hit);
+        let target = match (hit, &self.form) {
+            (Hit::Field(i), Some(form)) => form.fields[i],
+            _ => self.hwnd,
+        };
+        unsafe {
+            let _ = SetFocus(Some(target));
+        }
+        if let Hit::Check(id) | Hit::Edit(id) | Hit::Delete(id) = hit
+            && let Some(row) = self.layout.rows.iter().find(|r| r.id == id)
+        {
+            let list = self.layout.list;
+            let below = (row.rect.y + row.rect.h - list.y - list.h).max(0.0);
+            let above = (list.y - row.rect.y).max(0.0);
+            self.view.scroll += if above > 0.0 { -above } else { below };
+        }
+        self.relayout();
+    }
+
+    /// Returns true when the key was used.
+    fn key(&mut self, target: HWND, key: VIRTUAL_KEY) -> bool {
+        let field = self.form.as_ref().and_then(|f| f.fields.iter().position(|h| *h == target));
+        if field.is_none() && target != self.hwnd {
+            return false;
+        }
+        match key {
+            VK_TAB => self.move_focus(unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0),
+            VK_ESCAPE if self.view.form => self.act(Hit::Cancel),
+            VK_ESCAPE if self.view.calendar => self.act(Hit::Calendar),
+            VK_RETURN if field == Some(0) => self.act(Hit::Save),
+            VK_RETURN | VK_SPACE if field.is_none() => match self.focus {
+                Some(hit) => self.act(hit),
+                None => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn mouse_moved(&mut self, at: Option<(f32, f32)>) {
+        let under = |p: Option<(f32, f32)>| p.map(|(x, y)| (self.layout.hit(x, y), self.layout.row_at(x, y)));
+        let changed = under(self.mouse) != under(at);
+        if at.is_some() && self.mouse.is_none() {
+            unsafe {
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.hwnd,
+                    dwHoverTime: 0,
+                });
+            }
+        }
+        self.mouse = at;
+        if changed {
+            self.redraw();
+        }
+    }
+
+    fn animate(&mut self) {
+        let Some((_, at)) = self.ticked else { return self.end_hold() };
+        if at.elapsed() >= HOLD {
+            self.end_hold();
+            self.relayout();
+        } else {
+            if at.elapsed() >= STRIKE {
+                unsafe {
+                    SetTimer(Some(self.hwnd), TICK_TIMER, (HOLD - STRIKE).as_millis() as u32, None);
+                }
+            }
+            self.redraw();
+        }
+    }
+
     /// Returns None for messages that need default handling.
-    fn handle(&mut self, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_PAINT => {
                 unsafe {
@@ -231,6 +507,29 @@ impl App {
             WM_SIZE => self.relayout(),
             WM_NCHITTEST => return Some(LRESULT(self.hit_test(point(lp)) as isize)),
             WM_EXITSIZEMOVE => self.moved(),
+            WM_MOUSEMOVE => self.mouse_moved(Some(self.to_dip(lp))),
+            WM_MOUSELEAVE => self.mouse_moved(None),
+            WM_LBUTTONDOWN => {
+                let (x, y) = self.to_dip(lp);
+                self.pressed = self.layout.hit(x, y);
+                self.focus = None;
+                self.redraw();
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = self.to_dip(lp);
+                if let Some(hit) = self.pressed.take().filter(|p| self.layout.hit(x, y) == Some(*p)) {
+                    self.act(hit);
+                }
+            }
+            WM_MOUSEWHEEL => {
+                self.view.scroll -= (wp.0 >> 16) as i16 as f32 / 120.0 * 48.0;
+                self.relayout();
+            }
+            WM_TIMER if wp.0 == TICK_TIMER => self.animate(),
+            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE && !self.form_error.is_empty() => {
+                self.form_error = "";
+                self.redraw();
+            }
             _ => return None,
         }
         Some(LRESULT(0))
@@ -252,18 +551,85 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             return LRESULT(0);
         },
+        WM_CTLCOLOREDIT => {
+            let p = palette(PAPER.get());
+            let mut brush = EDIT_BRUSH.get();
+            let result = edit_colors(HDC(wp.0 as *mut _), p.paper, p.text, &mut brush);
+            EDIT_BRUSH.set(brush);
+            return result;
+        }
         WM_DESTROY => unsafe {
             PostQuitMessage(0);
             return LRESULT(0);
         },
         _ => {}
     }
-    let (handled, message) = APP.with(|app| match app.try_borrow_mut().as_deref_mut() {
-        Ok(Some(app)) => (app.handle(msg, wp, lp), app.message.take()),
+    let handled = APP.with(|app| match app.try_borrow_mut().as_deref_mut() {
+        Ok(Some(app)) => app.handle(msg, wp, lp),
+        _ => None,
+    });
+    if handled.is_some() {
+        after_event(hwnd);
+    }
+    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+}
+
+/// Runs what opens a modal loop, which must not happen while APP is borrowed.
+fn after_event(hwnd: HWND) {
+    let (message, menu) = APP.with(|app| match app.try_borrow_mut().as_deref_mut() {
+        Ok(Some(app)) => {
+            let menu = std::mem::take(&mut app.wants_menu).then(|| {
+                let anchor = app.layout.hits.iter().find(|(_, h)| *h == Hit::Menu).map_or((0.0, 0.0), |(r, _)| (r.x + r.w, r.y + r.h));
+                (app.data.settings.clone(), anchor)
+            });
+            (app.message.take(), menu)
+        }
         _ => (None, None),
     });
     if let Some(text) = message {
         report(Some(hwnd), &text);
     }
-    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+    let Some((settings, anchor)) = menu else { return };
+    match show_menu(hwnd, &settings, anchor) {
+        0 => {}
+        id if id == Command::Hide as i32 => unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        },
+        id if id == Command::Quit as i32 => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        id => {
+            APP.with_borrow_mut(|app| {
+                if let Some(app) = app {
+                    app.command(id);
+                }
+            });
+            after_event(hwnd);
+        }
+    }
+}
+
+/// Returns the chosen command, or 0.
+fn show_menu(hwnd: HWND, settings: &Settings, anchor: (f32, f32)) -> i32 {
+    unsafe {
+        let (Ok(menu), Ok(papers)) = (CreatePopupMenu(), CreatePopupMenu()) else { return 0 };
+        let add = |menu: HMENU, id: Command, text: PCWSTR, checked: bool| {
+            let _ = AppendMenuW(menu, if checked { MF_STRING | MF_CHECKED } else { MF_STRING }, id as usize, text);
+        };
+        add(papers, Command::Yellow, w!("Vàng"), settings.paper == Paper::Yellow);
+        add(papers, Command::Light, w!("Sáng"), settings.paper == Paper::Light);
+        add(papers, Command::Dark, w!("Tối"), settings.paper == Paper::Dark);
+        let _ = AppendMenuW(menu, MF_POPUP, papers.0 as usize, w!("Màu giấy"));
+        add(menu, Command::Fold, if settings.folded { w!("Mở rộng") } else { w!("Thu gọn") }, false);
+        add(menu, Command::Autostart, w!("Chạy cùng Windows"), settings.autostart);
+        add(menu, Command::ClearDone, w!("Xoá việc đã xong"), false);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add(menu, Command::Hide, w!("Ẩn"), false);
+        add(menu, Command::Quit, w!("Thoát"), false);
+        let (rc, s) = (window_rect(hwnd), scale(hwnd));
+        let (x, y) = (rc.left + (anchor.0 * s) as i32, rc.top + (anchor.1 * s) as i32);
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, x, y, None, hwnd, None);
+        let _ = DestroyMenu(menu);
+        chosen.0
+    }
 }
