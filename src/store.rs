@@ -77,9 +77,10 @@ impl Data {
     }
 
     /// Open tasks first, then done ones, each in insertion order.
-    pub fn for_day(&self, day: Date) -> Vec<&Task> {
+    /// `hold` keeps a just-toggled task in its old group.
+    pub fn for_day(&self, day: Date, hold: Option<u64>) -> Vec<&Task> {
         let mut tasks: Vec<_> = self.tasks.iter().filter(|t| t.date == day).collect();
-        tasks.sort_by_key(|t| t.done);
+        tasks.sort_by_key(|t| t.done != (Some(t.id) == hold));
         tasks
     }
 
@@ -184,8 +185,10 @@ mod tests {
             data.upsert(None, t, "", day);
         }
         data.tasks[0].done = true;
-        let titles: Vec<_> = data.for_day(today).iter().map(|t| t.title.as_str()).collect();
+        let titles: Vec<_> = data.for_day(today, None).iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, ["b", "a"]);
+        let held: Vec<_> = data.for_day(today, Some(1)).iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(held, ["a", "b"]);
     }
 
     #[test]

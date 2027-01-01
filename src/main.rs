@@ -1,4 +1,5 @@
 mod date;
+mod layout;
 mod store;
 
 use windows::Win32::Foundation::*;
