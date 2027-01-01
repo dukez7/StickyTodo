@@ -3,10 +3,11 @@ use crate::date::{Date, add_months, ms_to_midnight, rollover};
 use crate::form::{Form, edit_colors};
 use crate::import::Import;
 use crate::layout::{self, HEADER, Hit, Layout, Rect, View};
-use crate::render::{Frame, Renderer, palette};
+use crate::look::{Colors, THEMES, palette};
+use crate::render::{Frame, Renderer};
 use crate::steps::{self, Block};
 use crate::tray::{self, Tray};
-use crate::store::{Data, Paper, Settings};
+use crate::store::{Data, Settings};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -32,7 +33,7 @@ thread_local! {
     // Win32 re-enters wndproc from calls made while this is borrowed; such messages get default handling.
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static FOLDED: Cell<bool> = const { Cell::new(false) };
-    static PAPER: Cell<Paper> = const { Cell::new(Paper::Yellow) };
+    static COLORS: Cell<Colors> = const { Cell::new(THEMES[0].1) };
     static EDIT_BRUSH: Cell<(u32, HBRUSH)> = const { Cell::new((0, HBRUSH(std::ptr::null_mut()))) };
 }
 
@@ -45,9 +46,7 @@ const HOLD: Duration = Duration::from_millis(450);
 
 #[derive(Clone, Copy)]
 enum Command {
-    Yellow = 1,
-    Light,
-    Dark,
+    Settings = 1,
     Fold,
     Autostart,
     ClearDone,
@@ -74,6 +73,8 @@ struct App {
     /// Screen position of the menu to open
     wants_menu: Option<(i32, i32)>,
     wants_file: bool,
+    /// Settings color to choose: 0 paper, 1 text, 2 accent
+    wants_color: Option<usize>,
     tips: HWND,
     /// Button and text the tooltip is set up for
     tip: Option<(Rect, &'static str)>,
@@ -125,6 +126,21 @@ fn set_clipboard(hwnd: HWND, text: &str) -> Result<()> {
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+fn set_opacity(hwnd: HWND, percent: u8) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let layered = WS_EX_LAYERED.0 as isize;
+        // A solid window stays unlayered, which is cheaper to compose
+        let wanted = if percent < 100 { style | layered } else { style & !layered };
+        if wanted != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+        }
+        if percent < 100 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (percent.max(60) as u32 * 255 / 100) as u8, LWA_ALPHA);
+        }
     }
 }
 
@@ -192,11 +208,11 @@ pub fn run(path: PathBuf, startup: bool) -> Result<()> {
 
         let today = Date::today();
         let view = View { today, selected: today, month: (today.y, today.m), calendar: false, form: false, tall_form: false, scroll: 0.0, hold: None,
-            expanded: vec![], note: None, import: None };
+            expanded: vec![], note: None, import: None, settings: None };
         let renderer = Renderer::new(hwnd)?;
         let layout = layout::build(&data, &view, (320.0, 420.0), &|_, _, _| 0.0);
         let mut app = App { hwnd, path, data, view, layout, renderer, form: None, form_error: "",
-            mouse: None, pressed: None, focus: None, ticked: None, copied: None, wants_menu: None, wants_file: false, tips: create_tips(hwnd)?, tip: None, tray: Tray::new(hwnd, instance.into())?,
+            mouse: None, pressed: None, focus: None, ticked: None, copied: None, wants_menu: None, wants_file: false, wants_color: None, tips: create_tips(hwnd)?, tip: None, tray: Tray::new(hwnd, instance.into())?,
             show_msg: show_message(), taskbar_msg: RegisterWindowMessageW(w!("TaskbarCreated")), fitted: 0, message: None };
         if app.data.settings.pos.is_none() {
             let (left, top, width, _) = work_area(hwnd);
@@ -298,7 +314,11 @@ impl App {
     fn refresh(&mut self) {
         let settings = &self.data.settings;
         FOLDED.set(settings.folded);
-        PAPER.set(settings.paper);
+        COLORS.set(settings.look.colors);
+        if let Err(e) = self.renderer.set_look(&settings.look) {
+            self.message = Some(format!("Không đổi được kiểu chữ.\n{e}"));
+        }
+        set_opacity(self.hwnd, settings.look.opacity);
         let s = scale(self.hwnd);
         let work = work_area(self.hwnd);
         let wanted = self.build(settings.size).wanted_height;
@@ -321,7 +341,12 @@ impl App {
     }
 
     fn save(&mut self) {
-        if let Err(e) = self.data.save(&self.path) {
+        // A look that is only being previewed does not go to disk
+        let look = self.data.settings.look;
+        self.data.settings.look = self.view.settings.unwrap_or(look);
+        let result = self.data.save(&self.path);
+        self.data.settings.look = look;
+        if let Err(e) = result {
             self.message = Some(format!("Không lưu được danh sách việc. Thay đổi vẫn còn cho tới khi bạn thoát app.\n{}\n{e}", self.path.display()));
         }
     }
@@ -405,6 +430,26 @@ impl App {
         }
     }
 
+    fn open_settings(&mut self) {
+        self.close_form();
+        self.view.settings = Some(self.data.settings.look);
+        self.view.form = true;
+        self.view.calendar = false;
+        self.view.scroll = 0.0;
+        self.data.settings.folded = false;
+    }
+
+    fn drag_opacity(&mut self, x: f32) {
+        let Some((r, _)) = self.layout.panel.iter().find(|(_, h)| *h == Hit::Opacity) else { return };
+        let part = ((x - r.x - 8.0) / (r.w - 16.0)).clamp(0.0, 1.0);
+        self.set_opacity(60 + (part * 8.0).round() as u8 * 5);
+    }
+
+    fn set_opacity(&mut self, percent: u8) {
+        self.data.settings.look.opacity = percent.clamp(60, 100);
+        self.refresh();
+    }
+
     fn open_import(&mut self, path: &Path) {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         let text = match std::fs::read(path).map(String::from_utf8) {
@@ -444,6 +489,9 @@ impl App {
         }
         self.view.form = false;
         self.view.import = None;
+        if let Some(look) = self.view.settings.take() {
+            self.data.settings.look = look;
+        }
         self.view.tall_form = false;
         self.form_error = "";
     }
@@ -565,6 +613,10 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.view.settings.take().is_some() {
+            self.save();
+            return self.close_form();
+        }
         let Some(form) = &self.form else { return };
         if let Some(import) = &self.view.import {
             if import.chosen() == 0 {
@@ -639,6 +691,11 @@ impl App {
                 }
                 self.form_error = "";
             }
+            Hit::Theme(i) => self.data.settings.look.colors = THEMES[i].1,
+            Hit::Color(i) => self.wants_color = Some(i),
+            Hit::Size(size) => self.data.settings.look.size = size,
+            Hit::Hand(hand) => self.data.settings.look.hand = hand,
+            Hit::Opacity => {}
             Hit::Cancel => self.close_form(),
             Hit::Save => self.submit(),
             Hit::Field(_) => {}
@@ -651,12 +708,8 @@ impl App {
 
     fn command(&mut self, id: i32) {
         let is = |c: Command| id == c as i32;
-        if is(Command::Yellow) {
-            self.data.settings.paper = Paper::Yellow;
-        } else if is(Command::Light) {
-            self.data.settings.paper = Paper::Light;
-        } else if is(Command::Dark) {
-            self.data.settings.paper = Paper::Dark;
+        if is(Command::Settings) {
+            self.open_settings();
         } else if is(Command::Fold) {
             self.close_form();
             self.view.calendar = false;
@@ -707,7 +760,8 @@ impl App {
         unsafe {
             let _ = SetFocus(Some(target));
         }
-        let in_list = matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Delete(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Copy(..) | Hit::Pick(_));
+        let in_list = matches!(hit, Hit::Check(_) | Hit::Edit(_) | Hit::Delete(_) | Hit::Expand(_) | Hit::Step(..) | Hit::Note(..) | Hit::Copy(..) | Hit::Pick(_)
+            | Hit::Theme(_) | Hit::Color(_) | Hit::Size(_) | Hit::Hand(_) | Hit::Opacity);
         if in_list {
             let list = self.layout.list;
             let below = (at.y + at.h - list.y - list.h).max(0.0);
@@ -725,6 +779,10 @@ impl App {
         }
         match key {
             VK_TAB => self.move_focus(unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0),
+            VK_LEFT | VK_RIGHT if self.focus == Some(Hit::Opacity) => {
+                let now = self.data.settings.look.opacity;
+                self.set_opacity(if key == VK_LEFT { now.saturating_sub(5) } else { now.saturating_add(5) });
+            }
             VK_ESCAPE if self.view.form => self.act(Hit::Cancel),
             VK_ESCAPE if self.view.calendar => self.act(Hit::Calendar),
             VK_RETURN if field == Some(0) => self.act(Hit::Save),
@@ -793,15 +851,28 @@ impl App {
             WM_SIZE => self.relayout(),
             WM_NCHITTEST => return Some(LRESULT(self.hit_test(point(lp)) as isize)),
             WM_EXITSIZEMOVE => self.moved(),
-            WM_MOUSEMOVE => self.mouse_moved(Some(self.to_dip(lp))),
+            WM_MOUSEMOVE => {
+                let at = self.to_dip(lp);
+                if self.pressed == Some(Hit::Opacity) && wp.0 & 1 != 0 {
+                    self.drag_opacity(at.0);
+                }
+                self.mouse_moved(Some(at));
+            }
             WM_MOUSELEAVE => self.mouse_moved(None),
             WM_LBUTTONDOWN => {
                 let (x, y) = self.to_dip(lp);
                 self.pressed = self.layout.hit(x, y);
                 self.focus = None;
+                if self.pressed == Some(Hit::Opacity) {
+                    unsafe { SetCapture(self.hwnd) };
+                    self.drag_opacity(x);
+                }
                 self.redraw();
             }
             WM_LBUTTONUP => {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 let (x, y) = self.to_dip(lp);
                 if let Some(hit) = self.pressed.take().filter(|p| self.layout.hit(x, y) == Some(*p)) {
                     self.act(hit);
@@ -865,7 +936,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             return LRESULT(0);
         },
         WM_CTLCOLOREDIT => {
-            let p = palette(PAPER.get());
+            let p = palette(COLORS.get());
             let mut brush = EDIT_BRUSH.get();
             let result = edit_colors(HDC(wp.0 as *mut _), p.paper, p.text, &mut brush);
             EDIT_BRUSH.set(brush);
@@ -890,12 +961,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 /// Runs what opens a modal loop, which must not happen while APP is borrowed.
 fn after_event(hwnd: HWND) {
-    let (message, menu, file) = APP.with(|app| match app.try_borrow_mut().as_deref_mut() {
+    let (message, menu, file, color) = APP.with(|app| match app.try_borrow_mut().as_deref_mut() {
         Ok(Some(app)) => {
             let menu = app.wants_menu.take().map(|at| (app.data.settings.clone(), at));
-            (app.message.take(), menu, std::mem::take(&mut app.wants_file))
+            (app.message.take(), menu, std::mem::take(&mut app.wants_file), app.wants_color.take())
         }
-        _ => (None, None, false),
+        _ => (None, None, false, None),
     });
     if let Some(text) = message {
         report(Some(hwnd), &text);
@@ -907,6 +978,19 @@ fn after_event(hwnd: HWND) {
             }
         });
         after_event(hwnd);
+    }
+    if let Some(i) = color {
+        let now = COLORS.get();
+        if let Some(picked) = pick_color(hwnd, [now.paper, now.text, now.accent][i]) {
+            APP.with_borrow_mut(|app| {
+                // The panel may have been closed from the tray menu meanwhile
+                if let Some(app) = app.as_mut().filter(|a| a.view.settings.is_some()) {
+                    let c = &mut app.data.settings.look.colors;
+                    *[&mut c.paper, &mut c.text, &mut c.accent][i] = picked;
+                    app.refresh();
+                }
+            });
+        }
     }
     let Some((settings, at)) = menu else { return };
     match show_menu(hwnd, &settings, at) {
@@ -935,6 +1019,20 @@ fn after_event(hwnd: HWND) {
     }
 }
 
+fn pick_color(hwnd: HWND, now: u32) -> Option<u32> {
+    let swap = |c: u32| (c & 0xFF) << 16 | c & 0xFF00 | c >> 16;
+    let mut custom = [COLORREF(0xFFFFFF); 16];
+    let mut options = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: hwnd,
+        rgbResult: COLORREF(swap(now)),
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    unsafe { ChooseColorW(&mut options) }.as_bool().then(|| swap(options.rgbResult.0))
+}
+
 fn pick_file(hwnd: HWND) -> Option<PathBuf> {
     let mut path = vec![0u16; 32768];
     let mut options = OPENFILENAMEW {
@@ -954,14 +1052,11 @@ fn pick_file(hwnd: HWND) -> Option<PathBuf> {
 /// Returns the chosen command, or 0.
 fn show_menu(hwnd: HWND, settings: &Settings, (x, y): (i32, i32)) -> i32 {
     unsafe {
-        let (Ok(menu), Ok(papers)) = (CreatePopupMenu(), CreatePopupMenu()) else { return 0 };
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
         let add = |menu: HMENU, id: Command, text: PCWSTR, checked: bool| {
             let _ = AppendMenuW(menu, if checked { MF_STRING | MF_CHECKED } else { MF_STRING }, id as usize, text);
         };
-        add(papers, Command::Yellow, w!("Vàng"), settings.paper == Paper::Yellow);
-        add(papers, Command::Light, w!("Sáng"), settings.paper == Paper::Light);
-        add(papers, Command::Dark, w!("Tối"), settings.paper == Paper::Dark);
-        let _ = AppendMenuW(menu, MF_POPUP, papers.0 as usize, w!("Màu giấy"));
+        add(menu, Command::Settings, w!("Cài đặt"), false);
         add(menu, Command::Fold, if settings.folded { w!("Mở rộng") } else { w!("Thu gọn") }, false);
         add(menu, Command::Autostart, w!("Chạy cùng Windows"), settings.autostart);
         add(menu, Command::ClearDone, w!("Xoá việc đã xong"), false);

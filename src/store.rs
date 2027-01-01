@@ -1,4 +1,5 @@
 use crate::date::Date;
+use crate::look::{Look, THEMES};
 use crate::steps;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
@@ -17,7 +18,8 @@ pub struct Task {
     pub done: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// Only read, from data files older than `Look`
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Paper {
     Yellow,
     Light,
@@ -27,7 +29,9 @@ pub enum Paper {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub paper: Paper,
+    #[serde(skip_serializing)]
+    paper: Option<Paper>,
+    pub look: Look,
     pub pinned: bool,
     pub folded: bool,
     pub autostart: bool,
@@ -39,7 +43,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { paper: Paper::Yellow, pinned: false, folded: false, autostart: true, pos: None, size: (320.0, 420.0) }
+        Settings { paper: None, look: Look::default(), pinned: false, folded: false, autostart: true, pos: None, size: (320.0, 420.0) }
     }
 }
 
@@ -57,7 +61,10 @@ impl Data {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Data::default()),
             Err(e) => return Err(e),
         };
-        if let Ok(data) = serde_json::from_slice(&bytes) {
+        if let Ok(mut data) = serde_json::from_slice::<Data>(&bytes) {
+            if let Some(paper) = data.settings.paper.take() {
+                data.settings.look.colors = THEMES[paper as usize].1;
+            }
             return Ok(data);
         }
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -164,9 +171,22 @@ mod tests {
     fn missing_file_gives_defaults() {
         let data = Data::load(&dir("missing").join("data.json")).unwrap();
         assert!(data.tasks.is_empty());
-        assert_eq!(data.settings.paper, Paper::Yellow);
+        assert_eq!(data.settings.look, Look::default());
         assert!(data.settings.autostart);
         assert_eq!(data.settings.size, (320.0, 420.0));
+    }
+
+    #[test]
+    fn old_paper_becomes_a_theme() {
+        let path = dir("paper").join("data.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"tasks":[],"settings":{"paper":"Dark","pinned":true}}"#).unwrap();
+        let mut data = Data::load(&path).unwrap();
+        assert_eq!((data.settings.look.colors, data.settings.pinned), (THEMES[2].1, true));
+        data.settings.look.colors = THEMES[5].1;
+        data.settings.look.opacity = 80;
+        data.save(&path).unwrap();
+        assert_eq!(Data::load(&path).unwrap().settings.look, data.settings.look);
     }
 
     #[test]

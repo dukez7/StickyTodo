@@ -1,5 +1,6 @@
 use crate::date::{Date, days_in_month};
 use crate::import::Import;
+use crate::look::{Look, THEMES, TextSize, warning};
 use crate::steps::{self, Block};
 use crate::store::Data;
 
@@ -9,6 +10,7 @@ const FORM_AREA: f32 = 150.0;
 /// Extra height of the detail box while it holds more than two lines
 const TALL: f32 = 100.0;
 const IMPORT_AREA: f32 = 100.0;
+const SETTINGS_AREA: f32 = 46.0;
 const BUTTON: f32 = 28.0;
 const DAY_HEIGHT: f32 = 36.0;
 
@@ -60,6 +62,14 @@ pub enum Hit {
     Import,
     /// Checkbox of a section in the import list
     Pick(usize),
+    /// Settings: a ready-made set of colors
+    Theme(usize),
+    /// Settings: 0 paper, 1 text, 2 accent
+    Color(usize),
+    Size(TextSize),
+    /// Settings: whether done tasks are handwritten
+    Hand(bool),
+    Opacity,
     /// Native form control, by its place in the form
     Field(usize),
     Cancel,
@@ -95,6 +105,16 @@ pub struct View {
     pub note: Option<(u64, usize)>,
     /// Shown in place of the day's tasks; `form` is set too
     pub import: Option<Import>,
+    /// The look to go back to while the settings panel is open; `form` is set too
+    pub settings: Option<Look>,
+}
+
+/// A line of text in the settings panel; samples use the list's own styles
+pub struct Label {
+    pub rect: Rect,
+    pub text: String,
+    pub muted: bool,
+    pub sample: Option<Style>,
 }
 
 pub struct Row {
@@ -136,6 +156,11 @@ pub struct Layout {
     pub steps: Vec<StepRow>,
     pub notes: Vec<NoteRow>,
     pub picks: Vec<PickRow>,
+    /// Settings controls, unclipped
+    pub panel: Vec<(Rect, Hit)>,
+    pub labels: Vec<Label>,
+    /// Calendar legend entries, in the order of `LEGEND`
+    pub legend: Vec<Rect>,
     pub list: Rect,
     pub calendar: Option<Rect>,
     pub form: Option<Rect>,
@@ -171,6 +196,9 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
         steps: vec![],
         notes: vec![],
         picks: vec![],
+        panel: vec![],
+        labels: vec![],
+        legend: vec![],
         list: Rect::new(0.0, HEADER, w, 0.0),
         calendar: None,
         form: None,
@@ -188,7 +216,7 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
 
     let mut top = HEADER;
     if view.calendar {
-        top += calendar(&mut l, view, w);
+        top += calendar(&mut l, data, view, w);
     }
     top += 4.0;
 
@@ -203,7 +231,11 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
         content += rect.h;
         l.picks.push(PickRow { rect, title, label });
     }
-    let tasks = if view.import.is_some() { vec![] } else { data.for_day(view.selected, view.hold) };
+    if view.settings.is_some() {
+        content = settings(&mut l, &data.settings.look, measure);
+        targets.clone_from(&l.panel);
+    }
+    let tasks = if view.form && (view.import.is_some() || view.settings.is_some()) { vec![] } else { data.for_day(view.selected, view.hold) };
     for task in tasks {
         let (intro, steps) = steps::parse(&task.detail);
         let text_width = if steps.is_empty() { w - 96.0 } else { w - 126.0 };
@@ -255,6 +287,7 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
 
     let form_area = match view.import {
         Some(_) => IMPORT_AREA,
+        None if view.settings.is_some() => SETTINGS_AREA,
         None if view.tall_form => FORM_AREA + TALL,
         None => FORM_AREA,
     };
@@ -262,7 +295,11 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
     l.list = Rect::new(0.0, top, w, content.min((h - top - bottom).max(0.0)));
     l.max_scroll = content - l.list.h;
     l.scroll = view.scroll.clamp(0.0, l.max_scroll);
-    l.wanted_height = top + content.min(if view.import.is_some() { 320.0 } else { 160.0 }) + bottom;
+    l.wanted_height = top + content.min(match view.import {
+        Some(_) => 320.0,
+        None if view.settings.is_some() => f32::MAX,
+        None => 160.0,
+    }) + bottom;
 
     let (list, offset) = (l.list, top - l.scroll);
     for row in &mut l.rows {
@@ -284,6 +321,9 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
             rect.y += offset;
         }
     }
+    for rect in l.panel.iter_mut().map(|(r, _)| r).chain(l.labels.iter_mut().map(|t| &mut t.rect)) {
+        rect.y += offset;
+    }
     for (mut rect, hit) in targets {
         rect.y += offset;
         l.order.push((rect, hit));
@@ -296,8 +336,12 @@ pub fn build(data: &Data, view: &View, size: (f32, f32), measure: Measure) -> La
     if view.form {
         let form = Rect::new(0.0, y, w, form_area);
         l.form = Some(form);
-        l.fields = if view.import.is_some() { vec![Rect::new(108.0, y + 8.0, w - 122.0, 28.0)] } else { fields(form) };
-        let buttons = y + form_area - 42.0;
+        l.fields = match view.import {
+            Some(_) => vec![Rect::new(108.0, y + 8.0, w - 122.0, 28.0)],
+            None if view.settings.is_some() => vec![],
+            None => fields(form),
+        };
+        let buttons = y + form_area - if view.settings.is_some() { 38.0 } else { 42.0 };
         for (i, rect) in l.fields.clone().into_iter().enumerate() {
             l.push(rect, Hit::Field(i));
         }
@@ -367,8 +411,65 @@ fn fields(form: Rect) -> Vec<Rect> {
     ]
 }
 
+/// Lays out the settings panel and returns its height.
+fn settings(l: &mut Layout, look: &Look, measure: Measure) -> f32 {
+    let w = l.list.w;
+    let value = 108.0;
+    let mut y = 2.0;
+    let label = |l: &mut Layout, x: f32, y: f32, text: &str, muted: bool| {
+        l.labels.push(Label { rect: Rect::new(x, y, w - x - 8.0, 18.0), text: text.into(), muted, sample: None });
+    };
+    label(l, 14.0, y, "Mẫu màu", true);
+    y += 22.0;
+    let cell = (w - 28.0 - 18.0) / 4.0;
+    for i in 0..THEMES.len() {
+        let rect = Rect::new(14.0 + (cell + 6.0) * (i % 4) as f32, y + 44.0 * (i / 4) as f32, cell, 38.0);
+        l.panel.push((rect, Hit::Theme(i)));
+    }
+    y += 44.0 * THEMES.len().div_ceil(4) as f32 + 4.0;
+    label(l, 14.0, y, "Tự chọn màu", true);
+    y += 22.0;
+    let c = look.colors;
+    for (i, (name, color)) in [("Giấy", c.paper), ("Chữ", c.text), ("Màu nhấn", c.accent)].into_iter().enumerate() {
+        label(l, 14.0, y + 5.0, name, false);
+        l.panel.push((Rect::new(value, y, 48.0, 28.0), Hit::Color(i)));
+        label(l, value + 58.0, y + 5.0, &format!("#{color:06X}"), true);
+        y += 32.0;
+    }
+    if let Some(text) = warning(c) {
+        label(l, 14.0, y, &format!("⚠ {text}"), false);
+        y += 22.0;
+    }
+    y += 4.0;
+    let sizes = [TextSize::Small, TextSize::Medium, TextSize::Large].map(Hit::Size);
+    for (name, width, hits) in [("Cỡ chữ", 54.0, &sizes[..]), ("Việc đã xong", 81.0, &[Hit::Hand(true), Hit::Hand(false)])] {
+        label(l, 14.0, y + 5.0, name, false);
+        for (i, hit) in hits.iter().enumerate() {
+            l.panel.push((Rect::new(value + width * i as f32, y, width, 28.0), *hit));
+        }
+        y += 34.0;
+    }
+    label(l, 14.0, y + 5.0, "Độ đậm", false);
+    l.panel.push((Rect::new(value, y, w - value - 58.0, 28.0), Hit::Opacity));
+    label(l, w - 50.0, y + 5.0, &format!("{}%", look.opacity), true);
+    y += 36.0;
+    for (text, style) in [("Xem trước: việc đang làm", Style::Title), ("Xem trước: việc đã xong", Style::DoneTitle)] {
+        let rect = Rect::new(14.0, y, w - 28.0, measure(text, style, w - 28.0));
+        y += rect.h + 2.0;
+        l.labels.push(Label { rect, text: text.into(), muted: style == Style::DoneTitle, sample: Some(style) });
+    }
+    y + 4.0
+}
+
+/// Names and widths, marker included. The last one shows only when the month has such a day.
+pub const LEGEND: [(&str, f32); 4] = [("Đã qua", 62.0), ("Hôm nay", 74.0), ("Đang xem", 82.0), ("Còn việc trễ", 98.0)];
+
+pub fn is_late(data: &Data, today: Date, day: Date) -> bool {
+    day < today && data.has_open(day)
+}
+
 /// Adds the month grid below the header and returns its height.
-fn calendar(l: &mut Layout, view: &View, w: f32) -> f32 {
+fn calendar(l: &mut Layout, data: &Data, view: &View, w: f32) -> f32 {
     let (year, month) = view.month;
     let y = HEADER + 4.0;
     l.push(Rect::new(w - 138.0, y, 66.0, BUTTON), Hit::Today);
@@ -385,7 +486,18 @@ fn calendar(l: &mut Layout, view: &View, w: f32) -> f32 {
         l.push(rect, Hit::Day(Date { y: year, m: month, d }));
     }
     let weeks = (first + count).div_ceil(7) as f32;
-    let height = grid_y - HEADER + weeks * (DAY_HEIGHT + 2.0) + 6.0;
+    let mut height = grid_y - HEADER + weeks * (DAY_HEIGHT + 2.0) + 4.0;
+    let late = (1..=count).any(|d| is_late(data, view.today, Date { y: year, m: month, d }));
+    let mut x = 14.0;
+    for (_, width) in LEGEND.iter().take(if late { 4 } else { 3 }) {
+        if x + width > w - 6.0 {
+            x = 14.0;
+            height += 18.0;
+        }
+        l.legend.push(Rect::new(x, HEADER + height, *width, 16.0));
+        x += width;
+    }
+    height += 24.0;
     l.calendar = Some(Rect::new(0.0, HEADER, w, height));
     height
 }
@@ -406,7 +518,7 @@ mod tests {
 
     fn view(calendar: bool, scroll: f32) -> View {
         let today = d("2027-01-01");
-        View { today, selected: today, month: (2027, 1), calendar, form: false, tall_form: false, scroll, hold: None, expanded: vec![], note: None, import: None }
+        View { today, selected: today, month: (2027, 1), calendar, form: false, tall_form: false, scroll, hold: None, expanded: vec![], note: None, import: None, settings: None }
     }
 
     fn data(titles: &[String]) -> Data {
@@ -498,6 +610,35 @@ mod tests {
         assert_eq!(l.order.iter().filter(|(_, h)| matches!(h, Hit::Field(_))).count(), 1);
         assert!(l.hits.iter().any(|(r, h)| *h == Hit::Save && r.y + r.h <= 420.0));
         assert!(!l.order.iter().any(|(_, h)| matches!(h, Hit::Add | Hit::Import)));
+    }
+
+    #[test]
+    fn settings_replace_the_list() {
+        let data = data(&["x".into()]);
+        let mut v = view(false, 0.0);
+        v.form = true;
+        v.settings = Some(data.settings.look);
+        let l = build(&data, &v, (280.0, 900.0), &measure);
+        assert!(l.rows.is_empty() && l.fields.is_empty() && l.max_scroll == 0.0);
+        assert_eq!(l.panel.len(), 8 + 3 + 3 + 2 + 1);
+        assert!(l.panel.iter().all(|(r, h)| r.x + r.w <= 280.0 && l.hits.contains(&(*r, *h))));
+        assert!(l.wanted_height < 600.0);
+    }
+
+    #[test]
+    fn legend_mentions_late_days_only_when_there_are_some() {
+        let mut data = data(&[]);
+        let mut v = view(true, 0.0);
+        (v.today, v.selected) = (d("2027-01-14"), d("2027-01-14"));
+        data.upsert(None, "x", "", d("2027-01-20"));
+        assert_eq!(lay(&data, &v).legend.len(), 3);
+        data.upsert(None, "x", "", d("2027-01-05"));
+        let l = lay(&data, &v);
+        assert_eq!(l.legend.len(), 4);
+        let c = l.calendar.unwrap();
+        assert!(l.legend.iter().all(|r| r.x + r.w <= 320.0 && r.y + r.h <= c.y + c.h));
+        data.tasks[1].done = true;
+        assert_eq!(lay(&data, &v).legend.len(), 3);
     }
 
     #[test]
