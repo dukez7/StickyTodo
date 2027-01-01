@@ -1,6 +1,26 @@
-# StickyTodo
+<p align="center"><img src="assets/icon.png" width="96" alt="Icon StickyTodo: giấy nhớ vàng có dấu tick"></p>
+
+<h1 align="center">StickyTodo</h1>
+
+<p align="center">
+  <a href="https://github.com/dukez7/StickyTodo/releases/latest"><img src="https://img.shields.io/github/v/release/dukez7/StickyTodo?label=release&color=6B5500" alt="Bản phát hành mới nhất"></a>
+  <a href="https://github.com/dukez7/StickyTodo/releases"><img src="https://img.shields.io/github/downloads/dukez7/StickyTodo/total?label=downloads&color=6B5500" alt="Số lượt tải"></a>
+  <img src="https://img.shields.io/badge/Windows-11_x64-0078D4" alt="Windows 11 x64">
+  <img src="https://img.shields.io/badge/Rust-2024-B7410E?logo=rust" alt="Rust 2024">
+</p>
 
 Giấy nhớ todo cho Windows 11, viết bằng Rust với Win32 và Direct2D. Bật máy vào ngày có việc thì giấy nhớ hiện trên desktop với việc của hôm đó. Ngày không có việc thì app chạy ẩn. Bấm icon giấy nhớ ở khay hệ thống (mũi tên ^ cạnh đồng hồ) để gọi giấy nhớ lên, kể cả khi nó bị cửa sổ khác che.
+
+Màu giấy, màu chữ, cỡ chữ và độ đậm cửa sổ chỉnh trong menu "…", mục "Cài đặt".
+
+## Tải về
+
+1. Tải file zip ở trang [Releases](https://github.com/dukez7/StickyTodo/releases/latest) và giải nén vào thư mục bạn định để lâu dài.
+2. Chạy `StickyTodo.exe`. Từ lần đăng nhập sau, app tự chạy cùng Windows. Không muốn vậy thì bỏ tick "Chạy cùng Windows" trong menu "…".
+
+Nếu dời thư mục, mở lại app một lần để Windows nhận chỗ mới.
+
+File exe chưa ký số nên Windows có thể cảnh báo ở lần chạy đầu. Nếu không yên tâm, bạn tự build từ mã nguồn theo phần dưới.
 
 ## Việc nhiều bước
 
